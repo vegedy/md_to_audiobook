@@ -15,5 +15,6 @@ audio_kapitel/
 *.wav
 *.mp3
 *.m4b
+.md2audio-manifest.json
 
 .uv-cache/

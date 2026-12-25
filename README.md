@@ -44,26 +44,67 @@ Dieses Projekt lädt das Modell
 
 ## Verwendung
 
-Bis zur CLI (Issue #4) werden die Einstellungen in
-`src/md_to_audiobook/md_to_wav.py` vorgenommen: Markdown-Datei (`INPUT_MD`),
-Ausgabeordner (`OUT_DIR`), Sprecherreferenz (`SPEAKER_WAV`), Autor
-(`AUTHOR`), Gerät (`DEVICE`) und Ausgabeformat (`OUTPUT_FORMAT`).
-`auto` (Standard) verwendet CUDA, wenn verfügbar, andernfalls die CPU;
-`cpu` und `cuda` erlauben eine explizite Auswahl. Ist CUDA ausdrücklich
-angefordert, aber nicht verfügbar, bricht die Synthese mit einem Fehler ab.
-
-Anschließend aus dem Repository-Verzeichnis ausführen:
+Eine vollständige Konvertierung ohne Änderungen am Quellcode:
 
 ```bash
-uv run --locked --extra tts python md_to_wav.py
+uv run --locked --extra tts md2audio examples/bericht.md --speaker speaker.wav --output audio_kapitel --format mp3 --language de --device auto --author "Beispielautor"
 ```
 
-Mit `OUTPUT_FORMAT = "mp3"` wird das Hörbuch direkt als MP3 erzeugt.
-`wav_to_mp3.py` bleibt ein alternativer Einstiegspunkt für die direkte
-MP3-Erzeugung aus Markdown mit denselben Einstellungen (kein zweiter
-Konvertierungsschritt). Die Pipeline liest keine vorhandenen WAV-Dateien aus
-dem Ausgabeordner ein. Abgeschlossene Kapitel werden einzeln veröffentlicht;
-temporäre Synthese- und Exportdateien werden auch bei Fehlern entfernt.
+Dazu eine eigene WAV-Datei mit einer klaren Sprachaufnahme als
+`speaker.wav` im Repository-Verzeichnis ablegen. Verwende nur
+Sprecheraufnahmen, für deren Nutzung du berechtigt bist. Beim ersten
+Syntheselauf benötigt XTTS Internetzugang für den Modell-Download,
+ausreichend Speicherplatz und die Bestätigung der Modelllizenz.
+Nach Aktivierung der virtuellen Umgebung kann `md2audio` direkt
+aufgerufen werden, etwa `md2audio bericht.md --speaker speaker.wav`.
+
+```bash
+uv run --locked md2audio --help
+```
+
+| Argument | Standard / Bedeutung |
+| --- | --- |
+| `input` | Markdown-Datei (UTF-8; alternativ in TOML) |
+| `--speaker` | Erforderliche WAV-Sprecherreferenz |
+| `--output`, `-o` | `audio_kapitel` |
+| `--format` | `wav` oder `mp3` |
+| `--language` | `de`; weitere XTTS-Sprachen siehe `--help` |
+| `--device` | `auto`: CUDA falls verfügbar, sonst CPU; alternativ `cpu` oder `cuda` |
+| `--author` | `Perplexity AI` |
+| `--config` | Optionale TOML-Datei |
+| `--resume` / `--no-resume` | Wiederaufnahme aktivieren/deaktivieren (Standard: aus) |
+
+Deutsch verwendet die bisherige Abkürzungsnormalisierung. Andere Sprachen
+verwenden sprachabhängige Satzsegmentierung, soweit verfügbar, ansonsten
+begrenzte Textabschnitte. Das Outro wird auf Deutsch oder Englisch
+formuliert; bei anderen Sprachen enthält es Titel und Autor.
+
+### TOML und Wiederaufnahme
+
+```bash
+uv run --locked --extra tts md2audio --config examples/config.toml
+# Nach einem Abbruch (auch wenn der erste Lauf ohne --resume gestartet wurde):
+uv run --locked --extra tts md2audio --config examples/config.toml --resume
+```
+
+Die [Beispielkonfiguration](examples/config.toml) enthält alle Einstellungen.
+CLI-Argumente überschreiben TOML-Werte, diese wiederum die Standards.
+Relative TOML-Pfade beziehen sich auf die Konfigurationsdatei, relative
+CLI-Pfade auf das aktuelle Arbeitsverzeichnis. Ungültige Eingaben werden
+vor Synthesebeginn gemeldet.
+
+Jeder CLI-Lauf speichert nach dem erfolgreichen Export eines Kapitels
+atomar ein Manifest (`.md2audio-manifest.json`) im Ausgabeordner.
+Mit `--resume` werden nur vorhandene, unveränderte Ausgaben mit passender
+SHA-256-Prüfsumme, identischem Sprechtext, Sprecherdatei und identischen
+relevanten Einstellungen wiederverwendet. Geänderte, fehlende oder
+beschädigte Kapitel werden neu erzeugt. Ohne `--resume` startet ein neuer
+Lauf. Eine bereits fertige Datei bleibt bei einem fehlgeschlagenen Export
+erhalten. Nicht mehr zum Buch gehörige alte Dateien werden nicht gelöscht;
+für verschiedene Bücher empfiehlt sich jeweils ein eigener Ausgabeordner.
+Parallele Läufe im selben Ausgabeordner werden nicht unterstützt.
+
+Die bisherigen Skripte bleiben als alternative Einstiegspunkte erhalten.
 
 Die Pipeline kann auch direkt aus Python aufgerufen werden:
 

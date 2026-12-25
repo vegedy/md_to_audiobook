@@ -1,4 +1,4 @@
-"""Normalize spoken German text and split it into bounded TTS chunks."""
+"""Normalize spoken text and split it into bounded TTS chunks."""
 
 import re
 
@@ -74,16 +74,28 @@ def split_long_sentence(sentence: str, max_chars: int = MAX_CHARS) -> list[str]:
     return chunks
 
 
-def text_to_chunks(text: str, max_chars: int = MAX_CHARS) -> list[str]:
+def text_to_chunks(
+    text: str, max_chars: int = MAX_CHARS, *, language: str = "de"
+) -> list[str]:
     """Normalize before segmentation and retain every non-whitespace character."""
     if max_chars < 1:
         raise ValueError("max_chars must be positive")
 
-    normalized = expand_abbreviations(normalize_text(text))
+    normalized = (
+        expand_abbreviations(normalize_text(text))
+        if language == "de"
+        else " ".join(text.split())
+    )
     if not normalized:
         return []
 
-    sentences = Segmenter(language="de", clean=False).segment(normalized)
+    try:
+        segmenter = Segmenter(language=language.split("-")[0], clean=False)
+    except (ValueError, KeyError):
+        # XTTS supports languages for which pySBD has no sentence model.
+        sentences = [normalized]
+    else:
+        sentences = segmenter.segment(normalized)
     # Fall back to the original normalized text if sentence detection cannot
     # reproduce it exactly (e.g. unexpected special characters).
     if "".join(sentences) != normalized:

@@ -53,3 +53,11 @@ def test_empty_input(text):
 def test_invalid_limit_raises(split, limit):
     with pytest.raises(ValueError, match="positive"):
         split("Text", limit)
+
+
+def test_english_does_not_apply_german_abbreviations():
+    assert text_to_chunks("Dr. Smith speaks.", language="en") == ["Dr. Smith speaks."]
+
+
+def test_unsupported_segmenter_language_still_chunks_text():
+    assert text_to_chunks("abcdefgh", 4, language="cs") == ["abcd", "efgh"]

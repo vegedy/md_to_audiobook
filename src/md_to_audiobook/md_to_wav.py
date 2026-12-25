@@ -1,4 +1,4 @@
-"""Compatibility entry point; edit the settings below until issue #4."""
+"""Legacy entry point; prefer the md2audio CLI for new runs."""
 
 from pathlib import Path
 

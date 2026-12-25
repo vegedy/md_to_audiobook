@@ -278,3 +278,92 @@ def test_single_chapter_includes_both_intro_and_outro_and_loads_once_per_run(
         "Sie hörten: Buch, geschrieben von Ada",
     ] * 2
     assert_clean(model, tmp_path / "audio2")
+
+
+def test_resume_after_interruption_and_change(tmp_path, fake_tts):
+    model, loads = fake_tts
+    source = write_book(tmp_path, "## A\n\nFirst.\n\n## B\n\nSecond.\n\n## C\n\nThird.")
+    out_dir = tmp_path / "audio"
+    model.fail_on = "Second."
+    with pytest.raises(RuntimeError, match="synthesis failed"):
+        generate_audiobook(source, out_dir, resume=False, language="en")
+    assert (out_dir / "01_a.wav").is_file()
+    assert not (out_dir / "02_b.wav").exists()
+    assert_clean(model, out_dir)
+
+    model.fail_on = None
+    model.calls.clear()
+    paths = generate_audiobook(source, out_dir, resume=True, language="en")
+    assert [text for text, _, _ in model.calls] == ["Second.", "Third."]
+    assert all(lang == "en" for _, _, lang in model.calls)
+    assert len(paths) == 3
+
+    model.calls.clear()
+    source.write_text(
+        "## A\n\nFirst.\n\n## B\n\nChanged.\n\n## C\n\nThird.", encoding="utf-8"
+    )
+    assert generate_audiobook(source, out_dir, resume=True, language="en") == paths
+    assert [text for text, _, _ in model.calls] == ["Changed."]
+
+    model.calls.clear()
+    loads.clear()
+    assert generate_audiobook(source, out_dir, resume=True, language="en") == paths
+    assert not model.calls
+    assert not loads
+
+
+def test_resume_rejects_missing_corrupted_and_changed_speaker(tmp_path, fake_tts):
+    model, _ = fake_tts
+    source = write_book(tmp_path, "## A\n\nFirst.\n\n## B\n\nSecond.")
+    speaker = tmp_path / "speaker.wav"
+    speaker.write_bytes(b"speaker 1")
+    out_dir = tmp_path / "audio"
+    paths = generate_audiobook(source, out_dir, speaker_wav=speaker, resume=False)
+    paths[0].write_bytes(b"partial")
+    paths[1].unlink()
+
+    model.calls.clear()
+    generate_audiobook(source, out_dir, speaker_wav=speaker, resume=True)
+    assert [text for text, _, _ in model.calls] == ["First.", "Second."]
+
+    speaker.write_bytes(b"speaker 2")
+    model.calls.clear()
+    generate_audiobook(source, out_dir, speaker_wav=speaker, resume=True)
+    assert [text for text, _, _ in model.calls] == ["First.", "Second."]
+
+    model.calls.clear()
+    generate_audiobook(source, out_dir, speaker_wav=speaker, resume=True, device="cpu")
+    assert [text for text, _, _ in model.calls] == ["First.", "Second."]
+
+
+def test_resume_invalidates_boundary_audio_when_book_title_or_chapters_change(
+    tmp_path, fake_tts
+):
+    model, _ = fake_tts
+    source = write_book(tmp_path, "# Book\n\n## A\n\nFirst.\n\n## B\n\nSecond.")
+    out_dir = tmp_path / "audio"
+    generate_audiobook(source, out_dir, resume=False, language="en")
+    model.calls.clear()
+    source.write_text(
+        "# Book\n\n## A\n\nFirst.\n\n## B\n\nSecond.\n\n## C\n\nThird.",
+        encoding="utf-8",
+    )
+    generate_audiobook(source, out_dir, resume=True, language="en")
+    assert [text for text, _, _ in model.calls] == [
+        "Second.",
+        "Third.",
+        "You listened to: Book, written by Perplexity AI",
+    ]
+
+
+def test_corrupt_manifest_rebuilds(tmp_path, fake_tts):
+    from md_to_audiobook.manifest import MANIFEST_NAME
+
+    model, _ = fake_tts
+    source = write_book(tmp_path, "Text.")
+    out_dir = tmp_path / "audio"
+    generate_audiobook(source, out_dir, resume=False)
+    (out_dir / MANIFEST_NAME).write_text("{broken", encoding="utf-8")
+    model.calls.clear()
+    generate_audiobook(source, out_dir, resume=True)
+    assert [text for text, _, _ in model.calls] == ["Text."]
