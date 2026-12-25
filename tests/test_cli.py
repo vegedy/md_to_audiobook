@@ -46,6 +46,31 @@ def test_cli_defaults_and_config_precedence(tmp_path, inputs, monkeypatch):
     settings = cli.resolve_settings(["--config", str(config)])
     assert settings["output"] == tmp_path / "configured"
     assert settings["resume"] is True
+    assert settings["input"] == source
+    assert settings["speaker"] == speaker
+
+
+def test_cli_input_overrides_config(tmp_path, inputs, monkeypatch):
+    source, speaker = inputs
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'input = "missing.md"\nspeaker = "speaker.wav"\n', encoding="utf-8"
+    )
+    settings = cli.resolve_settings([source.name, "--config", str(config)])
+    assert settings["input"] == Path(source.name)
+    assert settings["speaker"] == speaker
+
+
+def test_missing_input_fails_before_pipeline(inputs, monkeypatch, capsys):
+    _, speaker = inputs
+    monkeypatch.setattr(
+        cli, "generate_audiobook", lambda *a, **k: pytest.fail("synthesis")
+    )
+    assert cli.main(["--speaker", str(speaker)]) == 1
+    error = capsys.readouterr().err
+    assert "input: vorhandene Datei erforderlich" in error
+    assert "==SUPPRESS==" not in error
 
 
 @pytest.mark.parametrize(

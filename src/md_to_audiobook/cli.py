@@ -33,7 +33,9 @@ def parser() -> argparse.ArgumentParser:
         description="Markdown-Dokument als Hörbuch erzeugen (CLI > TOML > Standard).",
         argument_default=argparse.SUPPRESS,
     )
-    p.add_argument("input", nargs="?", type=Path, help="Markdown-Eingabedatei")
+    p.add_argument(
+        "input", nargs="?", type=Path, default=None, help="Markdown-Eingabedatei"
+    )
     p.add_argument("--speaker", type=Path, help="WAV-Sprecherreferenz (erforderlich)")
     p.add_argument("-o", "--output", type=Path, help="Ausgabeordner (audio_kapitel)")
     p.add_argument("--format", choices=CHOICES["format"], help="Audioformat (wav)")
@@ -69,6 +71,9 @@ def read_config(path: Path) -> dict:
 
 def resolve_settings(args: list[str] | None = None) -> dict:
     options = vars(parser().parse_args(args))
+    # argparse on Python 3.11 may convert a suppressed positional default to Path.
+    if options["input"] is None:
+        del options["input"]
     config_path = options.pop("config", None)
     settings = DEFAULTS | (read_config(config_path) if config_path else {}) | options
     for key, choices in CHOICES.items():
