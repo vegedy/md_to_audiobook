@@ -1,0 +1,11 @@
+# Relative Pfade beziehen sich auf diese TOML-Datei.
+input = "bericht.md"
+output = "../audio_google"
+backend = "google"
+format = "mp3"
+language = "de-DE"
+voice = "de-DE-Chirp3-HD-Orus"
+endpoint = "eu-texttospeech.googleapis.com"
+author = "Beispielautor"
+resume = true
+dry_run = true
