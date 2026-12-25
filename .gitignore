@@ -1,2 +1,19 @@
-.venv
+# Virtual environment and Python caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Generated audio and local reference audio
 audio_kapitel/
+*.wav
+*.mp3
+*.m4b
+
+.uv-cache/
