@@ -97,7 +97,7 @@ def test_google_cli_toml_precedence(tmp_path):
             "--language",
             "de-DE",
             "--voice",
-            "de-DE-Wavenet-A",
+            "de-DE-Wavenet-H",
             "--endpoint",
             "texttospeech.googleapis.com",
             "--no-resume",
@@ -107,7 +107,7 @@ def test_google_cli_toml_precedence(tmp_path):
     assert settings["input"] == source
     assert settings["backend"] == "google"
     assert settings["language"] == "de-DE"
-    assert settings["voice"] == "de-DE-Wavenet-A"
+    assert settings["voice"] == "de-DE-Wavenet-H"
     assert settings["endpoint"] == google.DEFAULT_ENDPOINT
     assert settings["resume"] is False
     assert settings["dry_run"] is False
@@ -136,7 +136,7 @@ def test_invalid_google_config_fails_before_client(args, tmp_path, cloud, capsys
 
 
 @pytest.mark.parametrize(
-    ("family", "price"), [("Chirp3-HD-Orus", 30), ("Wavenet-A", 4), ("Neural2-B", 16)]
+    ("family", "price"), [("Chirp3-HD-Orus", 30), ("Wavenet-H", 4), ("Neural2-H", 16)]
 )
 def test_dry_run_counts_normalized_text_and_no_api(
     tmp_path, cloud, capsys, family, price
@@ -208,7 +208,37 @@ def test_resume_preserves_verified_chapters_and_dry_run_is_read_only(
 @pytest.mark.parametrize(
     "changed",
     [
-        {"voice": "de-DE-Neural2-B"},
+        {"endpoint": google.EU_ENDPOINT},
+        {"output_format": "mp3"},
+        {"endpoint": google.EU_ENDPOINT, "output_format": "mp3"},
+    ],
+)
+def test_dry_run_resume_respects_endpoint_and_format(tmp_path, cloud, capsys, changed):
+    factory, client, _ = cloud
+    source = tmp_path / "book.md"
+    source.write_text("Text.", encoding="utf-8")
+    out = tmp_path / "audio"
+    generate_audiobook(source, out, backend="google", resume=False)
+    before = {path.name: path.read_bytes() for path in out.iterdir()}
+    factory.reset_mock()
+    client.synthesize_speech.reset_mock()
+
+    generate_audiobook(source, out, backend="google", resume=True, dry_run=True)
+    assert "0 Zeichen" in capsys.readouterr().out
+
+    generate_audiobook(
+        source, out, backend="google", resume=True, dry_run=True, **changed
+    )
+    assert "5 Zeichen" in capsys.readouterr().out
+    factory.assert_not_called()
+    client.synthesize_speech.assert_not_called()
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"voice": "de-DE-Neural2-H"},
         {"language": "en-US"},
         {"endpoint": google.EU_ENDPOINT},
     ],
