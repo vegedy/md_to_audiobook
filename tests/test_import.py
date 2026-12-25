@@ -12,6 +12,8 @@ def test_import_without_loading_tts(tmp_path):
         import md_to_audiobook
         import md_to_audiobook.markdown
         import md_to_audiobook.text
+        import md_to_audiobook.synthesis
+        import md_to_audiobook.pipeline
         import md_to_audiobook.md_to_wav
         import md_to_audiobook.wav_to_mp3
 

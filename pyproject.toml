@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# The existing synthesis script requires an NVIDIA GPU.
+# Optional speech synthesis (CPU or CUDA).
 tts = [
     "coqui-tts[codec]",
     "torch>=2.11.0",
