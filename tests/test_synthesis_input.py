@@ -1,37 +1,83 @@
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
+from mutagen.easyid3 import EasyID3
+from mutagen.mp3 import MP3
 from pydub import AudioSegment
+from pydub.generators import Sine
 
-from md_to_audiobook import md_to_wav
+from md_to_audiobook import pipeline, synthesis
+from md_to_audiobook.pipeline import generate_audiobook
+
+
+class FakeTTS:
+    def __init__(self):
+        self.calls = []
+        self.paths = []
+        self.fail_on = None
+
+    def tts_to_file(self, *, text, file_path, speaker_wav, language):
+        self.calls.append((text, speaker_wav, language))
+        path = Path(file_path)
+        self.paths.append(path)
+        if text == self.fail_on:
+            path.write_bytes(b"partial audio")
+            raise RuntimeError("synthesis failed")
+        with path.open("wb") as file:
+            Sine(440).to_audio_segment(duration=10, volume=-12).export(
+                file, format="wav"
+            )
+
+
+@pytest.fixture
+def fake_tts(monkeypatch):
+    model = FakeTTS()
+    loads = []
+
+    def load(device):
+        loads.append(device)
+        return model
+
+    monkeypatch.setattr(synthesis, "load_xtts", load)
+    return model, loads
+
+
+def write_book(tmp_path, text):
+    source = tmp_path / "book.md"
+    source.write_text(text, encoding="utf-8")
+    return source
+
+
+def assert_clean(model, out_dir):
+    assert all(not path.exists() and not path.parent.exists() for path in model.paths)
+    assert not list(out_dir.glob(".md-to-audiobook-*"))
 
 
 def test_pipeline_uses_parsed_chapters_and_bounded_normalized_chunks(
-    tmp_path, monkeypatch
+    tmp_path, fake_tts
 ):
-    calls = []
-
-    class FakeTTS:
-        def tts_to_file(self, *, text, file_path, **kwargs):
-            calls.append(text)
-            AudioSegment.silent(duration=10).export(file_path, format="wav")
-
-    monkeypatch.setattr(md_to_wav, "get_tts", lambda: FakeTTS())
-    monkeypatch.setattr(md_to_wav.tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(md_to_wav, "MAX_CHARS", 25)
-
-    source = tmp_path / "book.md"
-    source.write_text(
+    model, loads = fake_tts
+    source = write_book(
+        tmp_path,
         "# Das Buch\n\nEine Einleitung.\n\n"
         "## Leer\n\n```\nNicht lesen\n```\n\n"
         "## Kapitel\n\nDr. Müller nutzt [einen Link](https://example.org)[^1]. "
         + "x" * 80
         + "\n\n## Leer\n\n[^2]\n",
-        encoding="utf-8",
     )
-    paths = md_to_wav.synthesize_chapters(source, tmp_path / "audio")
+    out_dir = tmp_path / "audio"
+    speaker = tmp_path / "stimme.wav"
+    paths = generate_audiobook(
+        source, out_dir, speaker_wav=speaker, device="cpu", max_chars=25
+    )
 
     assert [path.name for path in paths] == ["01_einleitung.wav", "02_kapitel.wav"]
-    assert all(isinstance(path, Path) and path.is_file() for path in paths)
+    assert all(path.is_file() for path in paths)
+    assert loads == ["cpu"]
+    assert all(s == str(speaker) and lang == "de" for _, s, lang in model.calls)
+    calls = [text for text, _, _ in model.calls]
     assert all(0 < len(chunk) <= 25 for chunk in calls)
     combined = " ".join(calls)
     assert "Eine Einleitung." in combined
@@ -41,13 +87,194 @@ def test_pipeline_uses_parsed_chapters_and_bounded_normalized_chunks(
     assert "Nicht lesen" not in combined
     assert "https://" not in combined
     assert "[^" not in combined
+    assert_clean(model, out_dir)
 
 
-def test_empty_book_does_not_initialize_tts(tmp_path, monkeypatch):
-    def fail():
-        raise AssertionError("TTS should not load for an empty book")
+def test_document_order_intro_outro_pauses_normalization_and_foreign_files(
+    tmp_path, fake_tts
+):
+    model, loads = fake_tts
+    source = write_book(
+        tmp_path,
+        "# Das Buch\n\n## Leer\n\n"
+        "## Zulu\n\nErster Satz. Zweiter Satz.\n\n"
+        "## Mitte\n\nMittlerer Satz.\n\n"
+        "## Alpha\n\nLetzter Satz.\n\n## Leer\n",
+    )
+    out_dir = tmp_path / "audio"
+    out_dir.mkdir()
+    foreign = out_dir / "00_fremd.wav"
+    foreign.write_bytes(b"unrelated file")
 
-    monkeypatch.setattr(md_to_wav, "get_tts", fail)
-    source = tmp_path / "empty.md"
-    source.write_text("# Titel\n\n## Leeres Kapitel", encoding="utf-8")
-    assert md_to_wav.synthesize_chapters(source, tmp_path / "audio") == []
+    paths = generate_audiobook(source, out_dir, author="Ada")
+    assert [path.name for path in paths] == [
+        "01_zulu.wav",
+        "02_mitte.wav",
+        "03_alpha.wav",
+    ]
+    assert [text for text, _, _ in model.calls] == [
+        "Das Buch",
+        "Erster Satz.",
+        "Zweiter Satz.",
+        "Mittlerer Satz.",
+        "Letzter Satz.",
+        "Sie hörten: Das Buch, geschrieben von Ada",
+    ]
+    assert loads == ["auto"]
+
+    durations = [2430, 10, 2220]
+    for path, duration in zip(paths, durations, strict=True):
+        with path.open("rb") as wav:
+            audio = AudioSegment.from_wav(wav)
+        assert len(audio) == pytest.approx(duration, abs=2)
+        assert audio.max_dBFS == pytest.approx(-3.0, abs=0.1)
+    # The first chapter has both the intro pause and the inter-chunk pause.
+    with paths[0].open("rb") as wav:
+        first = AudioSegment.from_wav(wav)
+    assert first[100:2100].rms == 0
+    assert first[2240:2390].rms == 0
+
+    assert foreign.read_bytes() == b"unrelated file"
+    assert set(out_dir.iterdir()) == {*paths, foreign}
+    assert_clean(model, out_dir)
+
+
+def test_mp3_exports_only_current_chapters_with_metadata(
+    tmp_path, fake_tts, monkeypatch
+):
+    model, loads = fake_tts
+    source = write_book(
+        tmp_path, "# Buchtitel\n\n## Zulu\n\nErster.\n\n## Alpha\n\nZweiter."
+    )
+    out_dir = tmp_path / "audio"
+    out_dir.mkdir()
+    foreign = out_dir / "fremd.wav"
+    foreign.write_bytes(b"not a wav")
+    conversions = []
+
+    def encode(command, *, check):
+        assert check
+        assert command[0] == "ffmpeg"
+        wav_path = Path(command[command.index("-i") + 1])
+        mp3_path = Path(command[-1])
+        with wav_path.open("rb") as wav:
+            assert len(AudioSegment.from_wav(wav)) > 0
+        assert wav_path.parent == mp3_path.parent
+        assert wav_path.parent != out_dir
+        conversions.append((wav_path, mp3_path))
+        mp3_path.write_bytes(b"fake encoded audio")
+
+    monkeypatch.setattr(pipeline.subprocess, "run", encode)
+    paths = generate_audiobook(source, out_dir, output_format="mp3", author="Ada")
+
+    assert [path.name for path in paths] == ["01_zulu.mp3", "02_alpha.mp3"]
+    assert loads == ["auto"]
+    assert len(conversions) == 2
+    for track, (path, title) in enumerate(zip(paths, ["Zulu", "Alpha"]), start=1):
+        tags = EasyID3(path)
+        assert tags["title"] == [title]
+        assert tags["album"] == ["Buchtitel"]
+        assert tags["artist"] == ["Ada"]
+        assert tags["tracknumber"] == [str(track)]
+    assert all(not path.exists() for pair in conversions for path in pair)
+    assert foreign.read_bytes() == b"not a wav"
+    assert set(out_dir.iterdir()) == {*paths, foreign}
+    assert_clean(model, out_dir)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg nicht installiert")
+def test_real_mp3_encoding_with_simulated_speech(tmp_path, fake_tts):
+    model, _ = fake_tts
+    source = write_book(tmp_path, "Fließtext ohne Titel.")
+    out_dir = tmp_path / "audio"
+
+    (path,) = generate_audiobook(source, out_dir, output_format="mp3", author="Ada")
+
+    assert MP3(path).info.length > 0
+    tags = EasyID3(path)
+    assert tags["title"] == ["Inhalt"]
+    assert tags["album"] == ["book"]
+    assert tags["artist"] == ["Ada"]
+    assert tags["tracknumber"] == ["1"]
+    assert [text for text, _, _ in model.calls] == ["Fließtext ohne Titel."]
+    assert_clean(model, out_dir)
+
+
+def test_failed_synthesis_removes_all_temporary_files(tmp_path, fake_tts):
+    model, loads = fake_tts
+    model.fail_on = "Fehler."
+    source = write_book(
+        tmp_path,
+        "# Buch\n\n## Zuerst\n\nErfolg.\n\n## Danach\n\nFehler.\n\n## Leer\n",
+    )
+    out_dir = tmp_path / "audio"
+    out_dir.mkdir()
+    foreign = out_dir / "fremd.wav"
+    foreign.write_bytes(b"unrelated")
+
+    with pytest.raises(RuntimeError, match="synthesis failed"):
+        generate_audiobook(source, out_dir)
+
+    assert loads == ["auto"]
+    assert set(out_dir.iterdir()) == {out_dir / "01_zuerst.wav", foreign}
+    assert foreign.read_bytes() == b"unrelated"
+    assert_clean(model, out_dir)
+
+
+def test_failed_mp3_export_removes_temporary_files_and_preserves_existing_output(
+    tmp_path, fake_tts, monkeypatch
+):
+    model, _ = fake_tts
+    source = write_book(tmp_path, "Fließtext.")
+    out_dir = tmp_path / "audio"
+    out_dir.mkdir()
+    existing = out_dir / "01_inhalt.mp3"
+    existing.write_bytes(b"previous output")
+    temporary = []
+
+    def fail(command, *, check):
+        wav_path = Path(command[command.index("-i") + 1])
+        mp3_path = Path(command[-1])
+        assert wav_path.exists()
+        mp3_path.write_bytes(b"partial mp3")
+        temporary.extend([wav_path, mp3_path])
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        generate_audiobook(source, out_dir, output_format="mp3")
+
+    assert all(not path.exists() and not path.parent.exists() for path in temporary)
+    assert set(out_dir.iterdir()) == {existing}
+    assert existing.read_bytes() == b"previous output"
+    assert_clean(model, out_dir)
+
+
+def test_empty_book_does_not_initialize_tts(tmp_path, fake_tts):
+    model, loads = fake_tts
+    source = write_book(tmp_path, "# Titel\n\n## Leeres Kapitel")
+    out_dir = tmp_path / "audio"
+    assert generate_audiobook(source, out_dir) == []
+    assert not loads
+    assert not model.calls
+    assert not out_dir.exists()
+
+
+def test_single_chapter_includes_both_intro_and_outro_and_loads_once_per_run(
+    tmp_path, fake_tts
+):
+    model, loads = fake_tts
+    source = write_book(tmp_path, "# Buch\n\nText.")
+    for run in (1, 2):
+        paths = generate_audiobook(source, tmp_path / f"audio{run}", author="Ada")
+        assert len(paths) == 1
+        with paths[0].open("rb") as wav:
+            audio = AudioSegment.from_wav(wav)
+        assert len(audio) == pytest.approx(4430, abs=2)
+    assert loads == ["auto", "auto"]
+    assert [text for text, _, _ in model.calls] == [
+        "Buch",
+        "Text.",
+        "Sie hörten: Buch, geschrieben von Ada",
+    ] * 2
+    assert_clean(model, tmp_path / "audio2")
