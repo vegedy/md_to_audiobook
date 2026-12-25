@@ -130,10 +130,10 @@ def parse_markdown(markdown: str) -> Book:
                 reference_level = None
             if reference_level is None:
                 heading = _inline_text(tokens[i + 1].children or [])
-                if heading.casefold().rstrip(":") in _REFERENCE_HEADINGS:
-                    reference_level = level
-                elif level == 1 and title is None:
+                if level == 1 and title is None:
                     title = heading or None
+                elif heading.casefold().rstrip(":") in _REFERENCE_HEADINGS:
+                    reference_level = level
                 elif level == 2:
                     flush()
                     chapter_title = heading or "Kapitel"

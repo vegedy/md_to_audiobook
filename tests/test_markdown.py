@@ -97,6 +97,18 @@ def test_code_and_quoted_headings_do_not_create_chapters():
             "# Buch\n\n## Leer\n\n## Inhalt\n\nText.\n\n## Leer",
             Book("Buch", (Chapter("Inhalt", "Text."),)),
         ),
+        (
+            "# Literatur\n\nEin Text über Literatur.",
+            Book("Literatur", (Chapter("Literatur", "Ein Text über Literatur."),)),
+        ),
+        (
+            "# Quellen\n\nEinleitung.\n\n## Geschichte\n\nText.\n\n"
+            "# Literaturverzeichnis\n\nNicht lesen.",
+            Book(
+                "Quellen",
+                (Chapter("Einleitung", "Einleitung."), Chapter("Geschichte", "Text.")),
+            ),
+        ),
         ("# Buch", Book("Buch", ())),
         ("\n\n", Book(None, ())),
         ("# Buch\n\n## Leer\n\n```\ncode\n```\n\n[^1]\n\n---", Book("Buch", ())),
