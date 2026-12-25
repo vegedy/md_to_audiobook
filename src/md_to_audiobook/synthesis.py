@@ -32,6 +32,12 @@ LANGUAGES = (
 )
 
 
+class SynthesisBackend(Protocol):
+    def chunks(self, text: str) -> list[str]: ...
+
+    def synthesize(self, text: str) -> AudioSegment: ...
+
+
 class SpeechModel(Protocol):
     def tts_to_file(
         self, *, text: str, file_path: str, speaker_wav: str | None, language: str
@@ -79,10 +85,13 @@ class Synthesizer:
         self.max_chars = max_chars
         self._model: SpeechModel | None = None
 
+    def chunks(self, text: str) -> list[str]:
+        return text_to_chunks(text, self.max_chars, language=self.language)
+
     def synthesize(self, text: str) -> AudioSegment:
         """Normalize and speak text with a pause between bounded chunks."""
         combined = AudioSegment.silent(duration=0)
-        chunks = text_to_chunks(text, self.max_chars, language=self.language)
+        chunks = self.chunks(text)
         if not chunks:
             return combined
 

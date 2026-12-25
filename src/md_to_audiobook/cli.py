@@ -8,6 +8,7 @@ from pathlib import Path
 
 from pydub import AudioSegment
 
+from md_to_audiobook.google import google_settings
 from md_to_audiobook.pipeline import DEFAULT_AUTHOR, generate_audiobook
 from md_to_audiobook.synthesis import LANGUAGES
 
@@ -18,11 +19,13 @@ DEFAULTS = {
     "device": "auto",
     "author": DEFAULT_AUTHOR,
     "resume": False,
+    "backend": "xtts",
+    "dry_run": False,
 }
 PATH_KEYS = {"input", "output", "speaker"}
 CHOICES = {
     "format": ("wav", "mp3"),
-    "language": LANGUAGES,
+    "backend": ("xtts", "google"),
     "device": ("auto", "cpu", "cuda"),
 }
 
@@ -36,11 +39,30 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "input", nargs="?", type=Path, default=None, help="Markdown-Eingabedatei"
     )
-    p.add_argument("--speaker", type=Path, help="WAV-Sprecherreferenz (erforderlich)")
+    p.add_argument(
+        "--speaker", type=Path, help="WAV-Sprecherreferenz (nur XTTS, erforderlich)"
+    )
     p.add_argument("-o", "--output", type=Path, help="Ausgabeordner (audio_kapitel)")
     p.add_argument("--format", choices=CHOICES["format"], help="Audioformat (wav)")
-    p.add_argument("--language", choices=LANGUAGES, help="XTTS-Sprache (de)")
-    p.add_argument("--device", choices=CHOICES["device"], help="Rechengerät (auto)")
+    p.add_argument(
+        "--language",
+        help=f"XTTS: {', '.join(LANGUAGES)} (Standard: de); Google: Sprachcode (de-DE)",
+    )
+    p.add_argument(
+        "--backend", choices=CHOICES["backend"], help="Synthese-Backend (xtts)"
+    )
+    p.add_argument("--voice", help="Google-Stimme (z. B. de-DE-Chirp3-HD-Orus)")
+    p.add_argument(
+        "--endpoint", help="Google API-Hostname (z. B. eu-texttospeech.googleapis.com)"
+    )
+    p.add_argument(
+        "--dry-run",
+        action=argparse.BooleanOptionalAction,
+        help="Zeichen und Kosten ohne Synthese anzeigen",
+    )
+    p.add_argument(
+        "--device", choices=CHOICES["device"], help="XTTS-Rechengerät (auto)"
+    )
     p.add_argument("--author", help=f"Autor ({DEFAULT_AUTHOR})")
     p.add_argument("--config", type=Path, help="TOML-Konfigurationsdatei")
     p.add_argument(
@@ -54,14 +76,14 @@ def parser() -> argparse.ArgumentParser:
 def read_config(path: Path) -> dict:
     with path.open("rb") as file:
         config = tomllib.load(file)
-    unknown = config.keys() - (DEFAULTS.keys() | PATH_KEYS)
+    unknown = config.keys() - (DEFAULTS.keys() | PATH_KEYS | {"voice", "endpoint"})
     if unknown:
         raise ValueError(f"Unbekannte TOML-Schlüssel: {', '.join(sorted(unknown))}")
     # Validate file syntax/types even when a CLI argument overrides a value.
     for key, value in config.items():
-        if key == "resume":
+        if key in {"resume", "dry_run"}:
             if not isinstance(value, bool):
-                raise ValueError("resume muss true oder false sein")
+                raise ValueError(f"{key} muss true oder false sein")
         elif not isinstance(value, str) or not value.strip():
             raise ValueError(f"{key} muss eine nichtleere Zeichenkette sein")
         if key in PATH_KEYS:
@@ -75,25 +97,43 @@ def resolve_settings(args: list[str] | None = None) -> dict:
     if options["input"] is None:
         del options["input"]
     config_path = options.pop("config", None)
-    settings = DEFAULTS | (read_config(config_path) if config_path else {}) | options
+    provided = (read_config(config_path) if config_path else {}) | options
+    settings = DEFAULTS | provided
     for key, choices in CHOICES.items():
         if settings[key] not in choices:
             raise ValueError(f"Ungültiger Wert für {key}: {settings[key]}")
     if not settings["author"].strip():
         raise ValueError("author darf nicht leer sein")
-    for key in ("input", "speaker"):
+    if settings["backend"] == "google":
+        if {"speaker", "device"} & provided.keys():
+            raise ValueError("speaker und device sind nur für XTTS verfügbar.")
+        settings["language"], settings["voice"], settings["endpoint"] = google_settings(
+            settings["language"], settings.get("voice"), settings.get("endpoint")
+        )
+    else:
+        if {"voice", "endpoint"} & provided.keys():
+            raise ValueError("voice und endpoint sind nur für Google TTS verfügbar.")
+        if settings["language"] not in LANGUAGES:
+            raise ValueError(f"Unbekannte XTTS-Sprache: {settings['language']}")
+    required = ("input", "speaker") if settings["backend"] == "xtts" else ("input",)
+    for key in required:
         path = settings.get(key)
         if path is None or not path.is_file():
             raise ValueError(f"{key}: vorhandene Datei erforderlich ({path})")
     # Validate content before initializing the model.
     settings["input"].read_text(encoding="utf-8")
-    try:
-        with settings["speaker"].open("rb") as wav:
-            if len(AudioSegment.from_wav(wav)) == 0:
-                raise ValueError("leere Audiodatei")
-    except Exception as exc:
-        raise ValueError(f"Ungültige WAV-Sprecherreferenz: {exc}") from exc
-    if settings["format"] == "mp3" and shutil.which("ffmpeg") is None:
+    if settings["backend"] == "xtts":
+        try:
+            with settings["speaker"].open("rb") as wav:
+                if len(AudioSegment.from_wav(wav)) == 0:
+                    raise ValueError("leere Audiodatei")
+        except Exception as exc:
+            raise ValueError(f"Ungültige WAV-Sprecherreferenz: {exc}") from exc
+    if (
+        not settings["dry_run"]
+        and settings["format"] == "mp3"
+        and shutil.which("ffmpeg") is None
+    ):
         raise ValueError("FFmpeg wird für MP3 benötigt (im PATH).")
     output = settings["output"]
     if output.exists() and not output.is_dir():
@@ -107,12 +147,16 @@ def main(args: list[str] | None = None) -> int:
         paths = generate_audiobook(
             settings["input"],
             settings["output"],
-            speaker_wav=settings["speaker"],
+            speaker_wav=settings.get("speaker"),
             output_format=settings["format"],
             language=settings["language"],
             author=settings["author"],
             device=settings["device"],
             resume=settings["resume"],
+            backend=settings["backend"],
+            voice=settings.get("voice"),
+            endpoint=settings.get("endpoint"),
+            dry_run=settings["dry_run"],
         )
     except KeyboardInterrupt:
         print("Abgebrochen. Mit --resume fortsetzen.", file=sys.stderr)
@@ -120,7 +164,8 @@ def main(args: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"Fehler: {exc}", file=sys.stderr)
         return 1
-    print(f"Fertig: {len(paths)} Kapitel in {settings['output']}")
+    if not settings["dry_run"]:
+        print(f"Fertig: {len(paths)} Kapitel in {settings['output']}")
     return 0
 
 
