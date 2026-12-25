@@ -162,13 +162,14 @@ nur Fingerprints und Datei-Prüfsummen, keine Zugangsdaten.
 
 ```bash
 # Zuerst eine kostenfreie Schätzung (auch ohne SDK oder ADC möglich):
-uv run --locked md2audio examples/bericht.md --backend google --dry-run --resume -o audio_google
+uv run --locked md2audio examples/bericht.md --backend google --language de-DE --voice de-DE-Chirp3-HD-Orus --endpoint eu-texttospeech.googleapis.com --format mp3 --resume -o audio_google --dry-run
 
 # Synthese über Chirp 3 HD; Text wird an Google übertragen:
 uv run --locked --extra google md2audio examples/bericht.md --backend google --language de-DE --voice de-DE-Chirp3-HD-Orus --endpoint eu-texttospeech.googleapis.com --format mp3 --resume -o audio_google
 
-# Alternative Stimme:
-uv run --locked --extra google md2audio examples/bericht.md --backend google --voice de-DE-Neural2-B --resume -o audio_neural2
+# Alternative Stimmen (globaler Endpunkt):
+uv run --locked --extra google md2audio examples/bericht.md --backend google --voice de-DE-Neural2-H --resume -o audio_neural2
+uv run --locked --extra google md2audio examples/bericht.md --backend google --voice de-DE-Wavenet-H --resume -o audio_wavenet
 ```
 
 Die [Google-Beispielkonfiguration](examples/config.google.toml) nutzt den
@@ -219,8 +220,10 @@ Schätzung anhand der öffentlich angegebenen [Google-Tarife](https://cloud.goog
 
 `--dry-run` zählt die tatsächlich vorgesehenen normalisierten Sprechtexte
 (einschließlich Intro/Outro und Leerzeichen). Zusammen mit `--resume`
-werden bereits verifizierte Kapitel nicht eingerechnet. Es erfolgt kein
-API-Aufruf, und auch Ausgabedateien oder Manifest werden nicht verändert.
+werden bereits verifizierte Kapitel nicht eingerechnet. Für eine zum geplanten
+Syntheselauf passende Schätzung müssen alle Einstellungen (insbesondere Format,
+Stimme und Endpunkt) identisch sein; nur der Dry-run-Modus ändert sich. Es erfolgt
+kein API-Aufruf, und auch Ausgabedateien oder Manifest werden nicht verändert.
 Die Schätzung ist kein Kostendeckel: Freikontingente, Steuern, Änderungen
 der Tarife, Wiederholungen und tatsächlicher Verbrauch beeinflussen die
 Abrechnung. Prüfe die aktuellen Tarife vor der Synthese.
