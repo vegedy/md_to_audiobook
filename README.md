@@ -7,8 +7,13 @@ Hörbücher zu konvertieren.
 
 ## Features
 
-- Markdown-Dateien in Kapitel trennen
-- Lange Sätze aufteilen
+- Markdown strukturiert lesen: H1 ist der Buchtitel, H2 sind Kapitel.
+  Einleitung und Fließtext ohne H2 bleiben erhalten; leere Kapitel entfallen.
+- Linktexte und Unterüberschriften vorlesen; Codeblöcke, Fußnoten und
+  Quellenverzeichnisse auslassen (numerische Verweise in eckigen Klammern
+  werden außerhalb von Inline-Code als Quellenverweise behandelt).
+- Abkürzungen vor der Satzsegmentierung normalisieren und lange Sätze
+  oder Einzelwörter in Chunks von höchstens 250 Zeichen aufteilen.
 - Je Kapitel eine WAV-Datei erzeugen
 - WAV-Dateien in MP3 konvertieren und Metadaten hinzufügen
 
