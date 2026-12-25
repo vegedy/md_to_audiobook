@@ -102,8 +102,10 @@ def test_code_and_quoted_headings_do_not_create_chapters():
             Book("Literatur", (Chapter("Literatur", "Ein Text über Literatur."),)),
         ),
         (
-            "# Quellen\n\nEinleitung.\n\n## Geschichte\n\nText.\n\n"
-            "# Literaturverzeichnis\n\nNicht lesen.",
+            (
+                "# Quellen\n\nEinleitung.\n\n## Geschichte\n\nText.\n\n"
+                "# Literaturverzeichnis\n\nNicht lesen."
+            ),
             Book(
                 "Quellen",
                 (Chapter("Einleitung", "Einleitung."), Chapter("Geschichte", "Text.")),
