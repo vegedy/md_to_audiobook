@@ -18,6 +18,9 @@ dependencies = [
     "pysbd",
 ]
 
+[project.scripts]
+md2audio = "md_to_audiobook.cli:main"
+
 [project.optional-dependencies]
 # Optional speech synthesis (CPU or CUDA).
 tts = [

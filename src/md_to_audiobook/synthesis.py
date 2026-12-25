@@ -11,6 +11,25 @@ from md_to_audiobook.text import MAX_CHARS, text_to_chunks
 Device = Literal["auto", "cpu", "cuda"]
 MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
 SILENCE_BETWEEN_CHUNKS = 200
+LANGUAGES = (
+    "ar",
+    "cs",
+    "de",
+    "en",
+    "es",
+    "fr",
+    "hi",
+    "hu",
+    "it",
+    "ja",
+    "ko",
+    "nl",
+    "pl",
+    "pt",
+    "ru",
+    "tr",
+    "zh-cn",
+)
 
 
 class SpeechModel(Protocol):
@@ -45,12 +64,16 @@ class Synthesizer:
         *,
         speaker_wav: Path | None = None,
         device: Device = "auto",
+        language: str = "de",
         max_chars: int = MAX_CHARS,
     ) -> None:
         if device not in ("auto", "cpu", "cuda"):
             raise ValueError(f"Unbekanntes Gerät: {device}")
         if max_chars < 1:
             raise ValueError("max_chars must be positive")
+        if language not in LANGUAGES:
+            raise ValueError(f"Unbekannte Sprache: {language}")
+        self.language = language
         self.speaker_wav = speaker_wav
         self.device = device
         self.max_chars = max_chars
@@ -59,7 +82,7 @@ class Synthesizer:
     def synthesize(self, text: str) -> AudioSegment:
         """Normalize and speak text with a pause between bounded chunks."""
         combined = AudioSegment.silent(duration=0)
-        chunks = text_to_chunks(text, self.max_chars)
+        chunks = text_to_chunks(text, self.max_chars, language=self.language)
         if not chunks:
             return combined
 
@@ -73,7 +96,7 @@ class Synthesizer:
                     text=chunk,
                     file_path=str(chunk_path),
                     speaker_wav=str(self.speaker_wav) if self.speaker_wav else None,
-                    language="de",
+                    language=self.language,
                 )
                 with chunk_path.open("rb") as wav:
                     audio = AudioSegment.from_wav(wav)

@@ -1,0 +1,9 @@
+# Relative Pfade beziehen sich auf diese TOML-Datei.
+input = "bericht.md"
+speaker = "../speaker.wav"
+output = "../audio_kapitel"
+format = "mp3"
+language = "de"
+device = "auto"
+author = "Beispielautor"
+resume = false
