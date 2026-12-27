@@ -102,3 +102,45 @@ def test_mp3_music_decoded_without_writing_files(tmp_path):
 def test_invalid_fade_duration(value):
     with pytest.raises(ValueError, match="fade_out_ms"):
         StudioMusic(fade_out_ms=value)
+
+
+def test_ducking_follows_quiet_speech_without_pumping():
+    from md_to_audiobook.rendering import DUCK_MARGIN_DB, DUCK_WINDOW_MS, _duck_music
+
+    # Whole-utterance RMS would mask the quiet middle section.
+    loud = Sine(1000).to_audio_segment(duration=500, volume=-6)
+    quiet = loud.apply_gain(-30)
+    speech = loud + quiet + AudioSegment.silent(duration=200, frame_rate=44100) + loud
+    bed = Sine(250).to_audio_segment(duration=len(speech), volume=-12)
+    ducked, first_gain, last_gain = _duck_music(speech, bed)
+
+    assert len(ducked) == len(speech)
+    assert first_gain == pytest.approx(-DUCK_MARGIN_DB)
+    assert last_gain == pytest.approx(-DUCK_MARGIN_DB)
+    for start in range(0, len(speech), DUCK_WINDOW_MS):
+        voice = speech[start : start + DUCK_WINDOW_MS]
+        music = ducked[start : start + DUCK_WINDOW_MS]
+        if voice.rms:
+            assert music.dBFS <= voice.dBFS - DUCK_MARGIN_DB + 0.5
+        else:
+            assert music.dBFS < -65
+    # The envelope anticipates a quiet passage and recovers gradually.
+    assert ducked[350:400].rms > ducked[450:500].rms
+    assert ducked[1200:1250].rms < ducked[1450:1500].rms
+
+
+@pytest.mark.parametrize("duration", [17, 151, 1003])
+def test_ducking_preserves_length_with_different_sample_rates(duration):
+    from md_to_audiobook.rendering import _duck_music
+
+    speech = Sine(1000).to_audio_segment(duration=duration).set_frame_rate(24000)
+    bed = (
+        Sine(250)
+        .to_audio_segment(duration=duration, volume=-12)
+        .set_frame_rate(48000)
+        .set_channels(2)
+    )
+    ducked, _, _ = _duck_music(speech, bed)
+    assert len(ducked) == len(bed)
+    assert ducked.channels == 2
+    assert ducked.frame_rate == 48000

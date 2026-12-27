@@ -13,7 +13,7 @@ from pydub import AudioSegment
 from md_to_audiobook.audio_io import read_pcm_wav
 
 MusicMode = Literal["off", "file"]
-MUSIC_RENDER_VERSION = 1
+MUSIC_RENDER_VERSION = 2
 
 
 @dataclass(frozen=True)

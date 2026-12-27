@@ -249,9 +249,10 @@ paragraph_ms = 600
   `--music off` lässt sie sich auch bei konfiguriertem Dateipfad abschalten.
   Gültige Studio-Einstellungen werden im Plain-Modus ignoriert.
 - PCM-WAV (Mono/Stereo, 8/16/24/32 Bit, auch mit extensible-Header) und
-  MP3 (mit FFmpeg im PATH) werden unterstützt. Verwende eine hörbare Datei von mindestens 20 ms, für ein
-  musikalisches Motiv sinnvollerweise mehrere Sekunden. Die Datei wird vor
-  TTS-Aufrufen vollständig eingelesen und decodiert, auch im Dry-run.
+  MP3 (mit FFmpeg im PATH) werden unterstützt. Verwende eine hörbare Datei
+  von mindestens 20 ms, für ein musikalisches Motiv sinnvollerweise mehrere
+  Sekunden. Die Datei wird vor TTS-Aufrufen vollständig eingelesen und decodiert,
+  auch im Dry-run.
   Verwende ausschließlich Musik, für deren Nutzung du berechtigt bist.
 - Das Intro beginnt mit 4 Sekunden Musik, die während der echten
   Titelansage abgesenkt wird. Beim Outro beginnt dasselbe Motiv kurz vor
@@ -260,9 +261,9 @@ paragraph_ms = 600
   wiederholt; lange Motive auf die benötigte Dauer zugeschnitten.
 - Die Musik liegt ausschließlich unter den Titel-/Schlussansagen, nicht
   unter den Kapitelansagen oder dem Fließtext. Die ursprünglichen
-  semantischen Pausen bleiben erhalten. Die Musik wird gegenüber der
-  Sprachlautstärke abgesenkt und das fertige Kapitel auf maximal -3 dBFS
-  normalisiert. Kein zusätzlicher Download, Generierungsdienst oder API-Aufruf.
+  semantischen Pausen bleiben erhalten. Die Musik wird zeitabhängig gegenüber
+  der lokalen Sprachlautstärke abgesenkt (geglättete Pegelhüllkurve) und das
+  fertige Kapitel auf maximal -3 dBFS normalisiert. Kein zusätzlicher Download, Generierungsdienst oder API-Aufruf.
 - Für Musik, Regie und Export mit sehr langen Dateien wird ausreichend
   Arbeitsspeicher benötigt. Musikgenerierung (`auto`) folgt erst in Phase 3.
 
