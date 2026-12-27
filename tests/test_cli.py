@@ -308,7 +308,7 @@ def test_studio_music_cli_and_toml_precedence(tmp_path, inputs, monkeypatch):
     config.write_text(
         'input = "book.md"\nspeaker = "speaker.wav"\nmode = "studio"\n'
         '[studio]\nmusic = "file"\nmusic_file = "motif.wav"\nfade_out_ms = 900\n'
-        '[studio.pauses]\nparagraph_ms = 123\n',
+        "[studio.pauses]\nparagraph_ms = 123\n",
         encoding="utf-8",
     )
     args = ["--config", str(config)]

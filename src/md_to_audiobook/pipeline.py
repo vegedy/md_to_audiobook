@@ -158,9 +158,7 @@ def generate_audiobook(
     else:
         raise ValueError("Unbekanntes Backend (xtts oder google).")
     music_path = (
-        studio_music.file
-        if mode == "studio" and studio_music.mode == "file"
-        else None
+        studio_music.file if mode == "studio" and studio_music.mode == "file" else None
     )
     music = load_music(music_path) if music_path is not None else None
     book = parse_structured_markdown(md_path.read_text(encoding="utf-8"))

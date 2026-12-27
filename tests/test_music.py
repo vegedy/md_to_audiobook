@@ -63,9 +63,10 @@ def test_music_not_rendered_without_cues():
     speech = MockSpeech(200)
     plan = TrackPlan((Speech("Body"), Pause(200), Speech("Next")))
     music = Sine(250).to_audio_segment(duration=100)
-    assert render_track(plan, speech, music=music).raw_data == render_track(
-        plan, speech
-    ).raw_data
+    assert (
+        render_track(plan, speech, music=music).raw_data
+        == render_track(plan, speech).raw_data
+    )
 
 
 @pytest.mark.parametrize("kind", ["missing", "corrupt", "empty", "truncated", "silent"])

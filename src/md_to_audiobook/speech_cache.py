@@ -31,6 +31,7 @@ class SpeechCache:
         self.settings = synthesis_settings
         self.resume = resume
         self.planned: set[str] = set()
+        self.generated: set[str] = set()
 
     def chunks(self, text: str) -> list[str]:
         return self.synthesizer.chunks(text)
@@ -61,22 +62,22 @@ class SpeechCache:
             return None
 
     def pending_chunks(self, text: str) -> list[str]:
-        """Simulate reuse within a resumed run without writing anything."""
+        """Simulate cache reuse within a run without writing anything."""
         chunks = self.chunks(text)
-        if not chunks or not self.resume:
+        if not chunks:
             return chunks
         key = self._key(chunks)
         if key in self.planned:
             return []
         self.planned.add(key)
-        return [] if self._read(key) is not None else chunks
+        return [] if self.resume and self._read(key) is not None else chunks
 
     def synthesize(self, text: str) -> AudioSegment:
         chunks = self.chunks(text)
         if not chunks:
             return AudioSegment.silent(duration=0)
         key = self._key(chunks)
-        if self.resume:
+        if self.resume or key in self.generated:
             cached = self._read(key)
             if cached is not None:
                 return cached
@@ -84,6 +85,7 @@ class SpeechCache:
         if not len(audio):
             raise ValueError("Sprachsynthese lieferte eine leere Audiodatei.")
         self._write(key, audio)
+        self.generated.add(key)
         return audio
 
     def _write(self, key: str, audio: AudioSegment) -> None:

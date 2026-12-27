@@ -291,7 +291,7 @@ WAV mit SHA-256-Prüfsummen in `.md2audio-speech-cache/` im Ausgabeordner.
 Der Cache-Schlüssel enthält die tatsächlich normalisierten TTS-Chunks,
 Sprecherdatei bzw. Backend-/Stimmparameter und eine Cache-Version, aber
 keine Regiepausen, Musik- oder Exporteinstellungen. Wiederholte identische
-Sprachelemente benötigen bei `--resume` nur eine Synthese. Fertige Kapitel
+Sprachelemente benötigen innerhalb eines Laufs nur eine Synthese. Fertige Kapitel
 werden weiterhin über das Manifest geprüft; der Rendering-Schlüssel
 berücksichtigt zusätzlich Musikinhalt (SHA-256), Fades und Regieplan.
 Nur der erste und letzte Track werden durch Musikänderungen invalidiert.
@@ -301,7 +301,7 @@ Nur der erste und letzte Track werden durch Musikänderungen invalidiert.
   werden erneut synthetisiert. Nach einem Abbruch können auch bereits
   erzeugte Sprachelemente eines unvollständigen Kapitels weiterverwendet werden.
 - `--no-resume` (Standard): bewusst frische Synthese und Aktualisierung des
-  Caches. Für die Python-API bleibt `resume=None` zustandslos (kein Cache,
+  Caches, ohne vorhandene Cache-Einträge zu verwenden. Für die Python-API bleibt `resume=None` zustandslos (kein Cache,
   kein Manifest). Plain-Manifeste und Studio-Manifeste ohne Musik aus Phase 1
   bleiben gültig. Bei älteren Manifesten fehlen möglicherweise Sprachsegmente.
 - `--dry-run --resume` zählt nur tatsächlich fehlende normalisierte

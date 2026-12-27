@@ -385,3 +385,26 @@ def test_studio_music_dry_run_counts_uncached_speech(tmp_path, cloud, capsys):
     factory.assert_not_called()
     generate_audiobook(source, out, **settings)
     assert texts(client) == ["Changed."]
+
+
+def test_studio_fresh_run_reuses_only_new_speech_segments(tmp_path, cloud, capsys):
+    factory, client, _ = cloud
+    source = tmp_path / "book.md"
+    source.write_text("# Book\n\nFirst.\n\nFirst.", encoding="utf-8")
+    out = tmp_path / "studio"
+    settings = {
+        "backend": "google",
+        "language": "en-US",
+        "mode": "studio",
+        "author": "Ada",
+        "resume": False,
+    }
+    expected = ["Book", "First.", "You listened to: Book, written by Ada"]
+    for _ in range(2):
+        client.synthesize_speech.reset_mock()
+        factory.reset_mock()
+        generate_audiobook(source, out, **settings, dry_run=True)
+        assert f"{sum(map(len, expected))} Zeichen in 3 Chunks" in capsys.readouterr().out
+        factory.assert_not_called()
+        generate_audiobook(source, out, **settings)
+        assert texts(client) == expected
