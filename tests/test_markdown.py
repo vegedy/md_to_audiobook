@@ -187,3 +187,94 @@ def test_lists_tables_and_html_preserve_readable_content():
         "Zweite Zelle",
         "Text im HTML-Block.",
     ]
+
+
+def test_structured_blocks_preserve_plain_projection():
+    from md_to_audiobook.markdown import BlockKind, TextBlock, parse_structured_markdown
+
+    markdown = textwrap.dedent("""
+        # Book
+
+        Preamble.
+
+        ## Empty
+
+        ```python
+        print("not spoken")
+        ```
+
+        ## Real chapter
+
+        Paragraph [1] [link](https://example.org)[^note].
+
+        ### Detail
+
+        - First item
+          - Nested item
+        - Last item
+
+        > ## Quoted heading
+        > Quoted text.
+
+        | A | B |
+        | --- | --- |
+        | One | Two |
+
+        <div>HTML text.</div>
+
+        ### Sources
+
+        1. Omitted source.
+
+        [^note]: Omitted footnote.
+        """)
+    plain = parse_markdown(markdown)
+    book = parse_structured_markdown(markdown)
+
+    assert book.title == plain.title == "Book"
+    assert book.has_chapters
+    assert [chapter.heading for chapter in book.chapters] == [None, "Real chapter"]
+    assert (
+        tuple(Chapter(chapter.title, chapter.text) for chapter in book.chapters)
+        == plain.chapters
+    )
+    assert book.chapters[1].blocks == (
+        TextBlock(BlockKind.PARAGRAPH, "Paragraph link."),
+        TextBlock(BlockKind.SUBHEADING, "Detail"),
+        TextBlock(BlockKind.LIST_ITEM, "First item", 1),
+        TextBlock(BlockKind.LIST_ITEM, "Nested item", 2),
+        TextBlock(BlockKind.LIST_ITEM, "Last item", 3),
+        TextBlock(BlockKind.SUBHEADING, "Quoted heading"),
+        TextBlock(BlockKind.PARAGRAPH, "Quoted text."),
+        TextBlock(BlockKind.TABLE_CELL, "A"),
+        TextBlock(BlockKind.TABLE_CELL, "B"),
+        TextBlock(BlockKind.TABLE_CELL, "One"),
+        TextBlock(BlockKind.TABLE_CELL, "Two"),
+        TextBlock(BlockKind.TEXT, "HTML text."),
+    )
+
+
+def test_structured_book_distinguishes_unnamed_h2_from_no_h2():
+    from md_to_audiobook.markdown import parse_structured_markdown
+
+    book = parse_structured_markdown("# Book\n\n##\n\nA paragraph.")
+    assert book.has_chapters
+    assert book.chapters[0].heading == ""
+    assert parse_markdown("# Book\n\n##\n\nA paragraph.").chapters[0].title == "Kapitel"
+    book = parse_structured_markdown("# Book\n\nA paragraph.")
+    assert not book.has_chapters
+    assert book.chapters[0].heading is None
+
+
+def test_structured_list_item_identity_for_html_and_paragraphs():
+    from md_to_audiobook.markdown import BlockKind, TextBlock, parse_structured_markdown
+
+    markdown = "- First.\n\n  <div>Continuation</div>\n\n- Second."
+    book = parse_structured_markdown(markdown)
+    assert book.chapters[0].blocks == (
+        TextBlock(BlockKind.LIST_ITEM, "First.", 1),
+        TextBlock(BlockKind.TEXT, "Continuation", 1),
+        TextBlock(BlockKind.LIST_ITEM, "Second.", 2),
+    )
+    plain = parse_markdown(markdown)
+    assert plain.chapters[0].text == "First.\n\nContinuation\n\nSecond."

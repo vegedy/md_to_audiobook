@@ -18,6 +18,8 @@ Hörbücher zu konvertieren.
   oder MP3 exportieren; MP3-Dateien enthalten Kapitelname, Album, Autor
   und Tracknummer.
 - XTTS bei Bedarf einmal je Lauf auf CPU oder CUDA laden (Standard).
+- Optionaler Studio-Modus mit gesprochenen Kapitelansagen und konfigurierbaren
+  semantischen Pausen (ohne Musik), unabhängig vom Synthese-Backend.
 - Optional Google Cloud Text-to-Speech mit Chirp 3 HD, WaveNet oder Neural2,
   UTF-8-begrenzten Anfragen und kostenfreiem Dry-run verwenden.
 
@@ -68,6 +70,7 @@ uv run --locked md2audio --help
 | --- | --- |
 | `input` | Markdown-Datei (UTF-8; alternativ in TOML) |
 | `--backend` | `xtts` (Standard) oder `google` |
+| `--mode` | `plain` (Standard) oder `studio` |
 | `--speaker` | Erforderliche WAV-Sprecherreferenz für XTTS (nicht für Google) |
 | `--output`, `-o` | `audio_kapitel` |
 | `--format` | `wav` oder `mp3` |
@@ -93,7 +96,8 @@ uv run --locked --extra tts md2audio --config examples/config.toml
 uv run --locked --extra tts md2audio --config examples/config.toml --resume
 ```
 
-Die [Beispielkonfiguration](examples/config.toml) enthält alle Einstellungen.
+Die [Beispielkonfiguration](examples/config.toml) zeigt den Plain-Modus;
+eine separate [Studio-Konfiguration](examples/config.studio.toml) zeigt die Regieparameter.
 CLI-Argumente überschreiben TOML-Werte, diese wiederum die Standards.
 Relative TOML-Pfade beziehen sich auf die Konfigurationsdatei, relative
 CLI-Pfade auf das aktuelle Arbeitsverzeichnis. Ungültige Eingaben werden
@@ -129,6 +133,116 @@ paths = generate_audiobook(
     device="auto",
 )
 ```
+
+## Studio-Modus (optional)
+
+Der bisherige Plain-Modus bleibt Standard und vertont den Text wie bisher.
+Der Studio-Modus ergänzt die Kapitelansagen und die syntaktisch bzw.
+semantisch bestimmten Pausen, ohne den eigentlichen Dokumenttext zu
+erweitern oder zusammenzufassen. Musik, Ducking, Fades und separate
+Sprach-Caches sind noch nicht implementiert.
+
+### Bedienung und Regie
+
+```bash
+uv run --locked --extra tts md2audio examples/bericht.md --speaker speaker.wav --mode studio -o audio_studio
+uv run --locked --extra tts md2audio --config examples/config.studio.toml
+# Google: zunächst den Zeichenbedarf und die Kosten prüfen (ohne SDK/API):
+uv run --locked md2audio examples/bericht.md --backend google --mode studio --dry-run -o audio_studio_google
+```
+
+- Der erste Track enthält den Buchtitel und der letzte die Schlussansage
+  mit Titel und Autor; ohne H1 wird der Dateiname ohne Endung als Buchtitel
+  genutzt. Bei nur einem Track enthält dieser beide Ansagen.
+- Ein Text vor dem ersten H2-Kapitel wird auf Deutsch als „Einleitung“ bzw.
+  auf Englisch als „Introduction“ angesagt und nicht nummeriert.
+- Nichtleere H2-Kapitel werden ab eins gezählt; bereits erkennbare arabische,
+  römische oder ausgeschriebene Kapitelnummern werden nicht zusätzlich
+  angesagt. Römische Nummern werden für die Sprachausgabe bei deutschen und
+  englischen Ansagen in arabische Ziffern umgewandelt; Überschriften in
+  Dateinamen und Metadaten bleiben unverändert. Ohne H2 gibt es keine weitere
+  künstliche Kapitelansage.
+- Deutsche und englische Kapitel- und Schlussansagen berücksichtigen
+  auch regionale Sprachcodes (z. B. `en-US`, `de-DE`). Andere Sprachen
+  sprechen nur vorhandene Kapitelüberschriften; der neutrale Abschluss
+  enthält Titel und Autor.
+- Dateinamen, Reihenfolge, Metadaten und die bisherige Filterung von
+  Quellen, Fußnoten und Codeblöcken bleiben unverändert.
+
+### Pausenkonfiguration
+
+Die [Beispielkonfiguration](examples/config.studio.toml) nutzt die folgenden
+Standardwerte in Millisekunden. Einzelne Werte können ohne Angabe der
+übrigen Felder überschrieben werden. `0` deaktiviert die jeweilige Pause.
+
+```toml
+mode = "studio"
+
+[studio.pauses]
+paragraph_ms = 600
+list_item_ms = 400
+subheading_ms = 1200
+chapter_heading_ms = 1500
+chapter_transition_ms = 2500
+```
+
+- Absätze und andere normale Textblöcke werden mit `paragraph_ms` getrennt.
+- Zwischen aufeinanderfolgenden Listenelementen gilt `list_item_ms`,
+  zwischen Absätzen innerhalb desselben Listenelements `paragraph_ms`.
+- Direkt vor und nach Unterüberschriften gilt `subheading_ms`; nach einer
+  Kapitelansage hat `chapter_heading_ms` Vorrang.
+- `chapter_transition_ms` folgt nur am Ende eines nichtletzten Tracks.
+  Titel- und Schlussansage verwenden weiterhin jeweils 2.200 ms Abstand.
+- Pro Grenze wird nur eine semantische Pause eingeplant; die
+  technischen 200 ms zwischen TTS-Chunks innerhalb desselben
+  Sprachelements bleiben unverändert.
+
+Werte müssen nichtnegative Ganzzahlen sein; unbekannte TOML-Schlüssel
+werden abgewiesen. `--mode plain` überschreibt `mode = "studio"` aus
+der Konfiguration. Der Plain-Modus ignoriert gültige Studio-Pausenwerte.
+
+Über die Python-Schnittstelle:
+
+```python
+from pathlib import Path
+
+from md_to_audiobook.direction import StudioPauses
+from md_to_audiobook.pipeline import generate_audiobook
+
+generate_audiobook(
+    Path("bericht.md"),
+    Path("audio_studio"),
+    speaker_wav=Path("stimme.wav"),
+    mode="studio",
+    studio_pauses=StudioPauses(paragraph_ms=800),
+    resume=True,
+)
+```
+
+`--dry-run` zählt alle vorgesehenen Sprachelemente anhand derselben
+Chunking-Funktionen wie die Synthese. `--resume` prüft zusätzlich den
+versionsgebundenen Studio-Regieplan; Änderungen an tatsächlich verwendeten
+Pausen oder am Modus führen zur Neugenerierung der betroffenen Kapitel.
+Alte Plain-Manifeste bleiben gültig. Ein separater Sprach-Cache ist noch
+nicht verfügbar; eine geänderte Pause kann somit eine erneute Synthese
+des betroffenen Kapitels erforderlich machen.
+
+### Hörvergleich Plain / Studio (manuell)
+
+Mit identischem Backend, derselben Stimme und getrennten Ausgabeordnern:
+
+```bash
+uv run --locked --extra tts md2audio examples/hoervergleich.md --speaker speaker.wav --mode plain -o vergleich_plain
+uv run --locked --extra tts md2audio examples/hoervergleich.md --speaker speaker.wav --mode studio -o vergleich_studio
+```
+
+Der [Fachtext](examples/hoervergleich.md) enthält mehrere Kapitel, Absätze,
+eine Unterüberschrift und eine Liste. Die Tracks beider Modi abspielen
+und insbesondere Verständlichkeit, Kapitelnennung, natürliche Pausen,
+Übergänge sowie Texttreue vergleichen. Alternativ ist das Google-Backend
+mit identischer Stimme möglich; vor einem kostenpflichtigen Lauf
+`--dry-run` verwenden. Die automatisierten Tests prüfen Regie und
+Audiodauern mit Testsignalen, nicht die tatsächliche Hörqualität.
 
 ## Google Cloud Text-to-Speech (optional)
 
@@ -240,7 +354,7 @@ können Kosten verursachen. [Kontingente und Eingabegrenzen](https://cloud.googl
 ### Reproduzierbarer Hörvergleich (manuell)
 
 Der [Beispieltext](examples/hoervergleich.md) enthält deutsche Fachsprache,
-Zahlen, Abkürzungen und mehrere Absätze. Beide Backends mit identischer
+Zahlen, Abkürzungen, mehrere Kapitel und Absätze. Beide Backends mit identischer
 Sprache und gleichem Autor in getrennte Verzeichnisse exportieren:
 
 ```bash
@@ -249,7 +363,7 @@ uv run --locked --extra google md2audio examples/hoervergleich.md --backend goog
 uv run --locked --extra google md2audio examples/hoervergleich.md --backend google --language de-DE --voice de-DE-Chirp3-HD-Orus --endpoint eu-texttospeech.googleapis.com -o vergleich_google
 ```
 
-Beide WAV-Dateien anhören und anhand der folgenden Kriterien vergleichen
+Die WAV-Tracks beider Backends anhören und anhand der folgenden Kriterien vergleichen
 (z. B. 1 = schlecht bis 5 = sehr gut; Texttreue zusätzlich gegen den Text prüfen):
 
 - Verständlichkeit (insbesondere Zahlen und Prozentangaben)

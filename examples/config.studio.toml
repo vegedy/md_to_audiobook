@@ -1,0 +1,17 @@
+# Relative Pfade beziehen sich auf diese TOML-Datei.
+input = "hoervergleich.md"
+speaker = "../speaker.wav"
+output = "../audio_studio"
+format = "wav"
+language = "de"
+device = "auto"
+author = "Beispielautor"
+resume = false
+mode = "studio"
+
+[studio.pauses]
+paragraph_ms = 600
+list_item_ms = 400
+subheading_ms = 1200
+chapter_heading_ms = 1500
+chapter_transition_ms = 2500

@@ -367,3 +367,217 @@ def test_corrupt_manifest_rebuilds(tmp_path, fake_tts):
     model.calls.clear()
     generate_audiobook(source, out_dir, resume=True)
     assert [text for text, _, _ in model.calls] == ["Text."]
+
+
+def test_studio_xtts_chunk_and_semantic_pauses(tmp_path, fake_tts, capsys):
+    model, loads = fake_tts
+    source = write_book(tmp_path, "# Book\n\n## Basics\n\nFirst. Second.\n\nThird.")
+    out_dir = tmp_path / "studio"
+    settings = {"mode": "studio", "author": "Ada", "language": "en"}
+    expected = [
+        "Book",
+        "Chapter 1: Basics",
+        "First.",
+        "Second.",
+        "Third.",
+        "You listened to: Book, written by Ada",
+    ]
+    planned = generate_audiobook(source, out_dir, **settings, dry_run=True)
+    assert (
+        f"{sum(map(len, expected))} Zeichen in {len(expected)} Chunks"
+        in capsys.readouterr().out
+    )
+    assert not model.calls and not loads and not out_dir.exists()
+
+    (path,) = generate_audiobook(source, out_dir, **settings)
+    assert [path] == planned
+    assert path.name == "01_basics.wav"
+    assert [text for text, _, _ in model.calls] == expected
+    assert loads == ["auto"]
+    audio = AudioSegment.from_wav(path)
+    # Six 10 ms chunks, title/outro pauses, heading pause, one technical
+    # intra-paragraph pause, and one semantic paragraph pause, without overlap.
+    assert len(audio) == pytest.approx(6760, abs=2)
+    assert audio[50:2150].rms == 0
+    assert audio[2250:3650].rms == 0
+    assert audio[3740:3900].rms == 0
+    assert audio[3950:4500].rms == 0
+    assert audio.max_dBFS == pytest.approx(-3.0, abs=0.1)
+    assert_clean(model, out_dir)
+
+
+def test_studio_resume_mode_switch_legacy_fingerprint_and_changed_pause(
+    tmp_path, fake_tts, capsys
+):
+    from md_to_audiobook.direction import StudioPauses
+    from md_to_audiobook.manifest import Manifest, fingerprint
+
+    model, loads = fake_tts
+    source = write_book(tmp_path, "# Book\n\n## A\n\nFirst.\n\nAgain.\n\n## B\n\nLast.")
+    out_dir = tmp_path / "audio"
+    args = {"author": "Ada", "language": "en"}
+    paths = generate_audiobook(source, out_dir, **args, resume=False)
+
+    # Exact pre-studio fingerprint (existing v1 manifests need no migration).
+    legacy_key = fingerprint(
+        {
+            "source": str(source.resolve()),
+            "intro": "Book",
+            "text": "First.\n\nAgain.",
+            "outro": None,
+            "title": "A",
+            "album": "Book",
+            "author": "Ada",
+            "track": 1,
+            "format": "wav",
+            "speaker": None,
+            "language": "en",
+            "device": "auto",
+            "model": synthesis.MODEL_NAME,
+            "max_chars": synthesis.MAX_CHARS,
+        }
+    )
+    assert Manifest(out_dir, resume=True).matches(paths[0], legacy_key)
+    model.calls.clear()
+    loads.clear()
+    assert generate_audiobook(source, out_dir, **args, resume=True) == paths
+    assert not model.calls and not loads
+
+    assert (
+        generate_audiobook(source, out_dir, **args, resume=True, mode="studio") == paths
+    )
+    assert [text for text, _, _ in model.calls] == [
+        "Book",
+        "Chapter 1: A",
+        "First.",
+        "Again.",
+        "Chapter 2: B",
+        "Last.",
+        "You listened to: Book, written by Ada",
+    ]
+    first = AudioSegment.from_wav(paths[0])
+    # No silence is repeated at the start of the second track.
+    assert len(first) == pytest.approx(6840, abs=2)
+    assert first[-2500:].rms == 0
+    assert AudioSegment.from_wav(paths[1])[:10].rms > 0
+
+    model.calls.clear()
+    loads.clear()
+    generate_audiobook(source, out_dir, **args, resume=True, mode="studio")
+    assert not model.calls and not loads
+
+    changed = StudioPauses(paragraph_ms=700)
+    before = paths[1].read_bytes()
+    manifest = (out_dir / ".md2audio-manifest.json").read_bytes()
+    generate_audiobook(
+        source,
+        out_dir,
+        **args,
+        resume=True,
+        mode="studio",
+        studio_pauses=changed,
+        dry_run=True,
+    )
+    pending = ["Book", "Chapter 1: A", "First.", "Again."]
+    assert f"{sum(map(len, pending))} Zeichen in 4 Chunks" in capsys.readouterr().out
+    assert not model.calls and not loads
+    assert (out_dir / ".md2audio-manifest.json").read_bytes() == manifest
+    generate_audiobook(
+        source, out_dir, **args, resume=True, mode="studio", studio_pauses=changed
+    )
+    assert [text for text, _, _ in model.calls] == pending
+    assert len(AudioSegment.from_wav(paths[0])) == pytest.approx(6940, abs=2)
+    assert paths[1].read_bytes() == before
+
+    model.calls.clear()
+    paths[1].write_bytes(b"bad")
+    generate_audiobook(
+        source, out_dir, **args, resume=True, mode="studio", studio_pauses=changed
+    )
+    assert [text for text, _, _ in model.calls] == [
+        "Chapter 2: B",
+        "Last.",
+        "You listened to: Book, written by Ada",
+    ]
+
+    model.calls.clear()
+    generate_audiobook(source, out_dir, **args, resume=True)
+    assert [text for text, _, _ in model.calls] == [
+        "Book",
+        "First.",
+        "Again.",
+        "Last.",
+        "You listened to: Book, written by Ada",
+    ]
+    assert Manifest(out_dir, resume=True).matches(paths[0], legacy_key)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg nicht installiert")
+def test_studio_mp3_retains_track_metadata(tmp_path, fake_tts):
+    model, _ = fake_tts
+    source = write_book(tmp_path, "## A\n\nFirst.\n\n## B\n\nLast.")
+    paths = generate_audiobook(
+        source,
+        tmp_path / "studio",
+        author="Ada",
+        language="en",
+        mode="studio",
+        output_format="mp3",
+    )
+    assert [path.name for path in paths] == ["01_a.mp3", "02_b.mp3"]
+    for track, (path, title) in enumerate(zip(paths, ("A", "B"), strict=True), 1):
+        assert MP3(path).info.length > 0
+        tags = EasyID3(path)
+        assert tags["title"] == [title]
+        assert tags["album"] == ["book"]
+        assert tags["artist"] == ["Ada"]
+        assert tags["tracknumber"] == [str(track)]
+    assert [text for text, _, _ in model.calls] == [
+        "book",
+        "Chapter 1: A",
+        "First.",
+        "Chapter 2: B",
+        "Last.",
+        "You listened to: book, written by Ada",
+    ]
+
+
+def test_studio_empty_book_does_not_initialize_tts(tmp_path, fake_tts):
+    model, loads = fake_tts
+    source = write_book(tmp_path, "# Book\n\n## Leer")
+    out_dir = tmp_path / "studio"
+    assert generate_audiobook(source, out_dir, mode="studio") == []
+    assert not model.calls and not loads and not out_dir.exists()
+
+
+@pytest.mark.parametrize("mode", ["", "unknown"])
+def test_invalid_mode_before_synthesis(tmp_path, fake_tts, mode):
+    model, loads = fake_tts
+    source = write_book(tmp_path, "Text.")
+    out_dir = tmp_path / "studio"
+    with pytest.raises(ValueError, match="Modus"):
+        generate_audiobook(source, out_dir, mode=mode)
+    assert not model.calls and not loads and not out_dir.exists()
+
+
+def test_studio_resume_after_interrupted_synthesis(tmp_path, fake_tts):
+    model, _ = fake_tts
+    source = write_book(tmp_path, "# Book\n\n## A\n\nFirst.\n\n## B\n\nFailure.")
+    out_dir = tmp_path / "studio"
+    settings = {"mode": "studio", "language": "en", "author": "Ada"}
+    model.fail_on = "Failure."
+    with pytest.raises(RuntimeError, match="synthesis failed"):
+        generate_audiobook(source, out_dir, **settings, resume=False)
+    assert (out_dir / "01_a.wav").is_file()
+    assert not (out_dir / "02_b.wav").exists()
+    assert_clean(model, out_dir)
+
+    model.fail_on = None
+    model.calls.clear()
+    paths = generate_audiobook(source, out_dir, **settings, resume=True)
+    assert len(paths) == 2
+    assert [text for text, _, _ in model.calls] == [
+        "Chapter 2: B",
+        "Failure.",
+        "You listened to: Book, written by Ada",
+    ]
