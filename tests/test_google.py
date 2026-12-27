@@ -350,3 +350,38 @@ def test_studio_google_dry_run_counts_all_speech_and_resume(tmp_path, cloud, cap
     assert generate_audiobook(source, out, **settings, resume=True) == planned
     factory.assert_not_called()
     assert (out / MANIFEST_NAME).read_bytes() == before
+
+
+def test_studio_music_dry_run_counts_uncached_speech(tmp_path, cloud, capsys):
+    from md_to_audiobook.music import StudioMusic
+
+    factory, client, _ = cloud
+    source = tmp_path / "book.md"
+    source.write_text("# Book\n\nFirst.\n\nFirst.", encoding="utf-8")
+    music = tmp_path / "motif.wav"
+    Sine(250).to_audio_segment(duration=150).export(music, format="wav")
+    out = tmp_path / "studio"
+    settings = {
+        "backend": "google",
+        "language": "en-US",
+        "mode": "studio",
+        "author": "Ada",
+        "studio_music": StudioMusic("file", music, 500),
+        "resume": True,
+    }
+    generate_audiobook(source, out, **settings, dry_run=True)
+    expected = ["Book", "First.", "You listened to: Book, written by Ada"]
+    assert f"{sum(map(len, expected))} Zeichen in 3 Chunks" in capsys.readouterr().out
+    factory.assert_not_called()
+    assert not out.exists()
+    generate_audiobook(source, out, **settings)
+    assert texts(client) == expected
+
+    client.synthesize_speech.reset_mock()
+    factory.reset_mock()
+    source.write_text("# Book\n\nFirst.\n\nChanged.", encoding="utf-8")
+    generate_audiobook(source, out, **settings, dry_run=True)
+    assert "8 Zeichen in 1 Chunks" in capsys.readouterr().out
+    factory.assert_not_called()
+    generate_audiobook(source, out, **settings)
+    assert texts(client) == ["Changed."]

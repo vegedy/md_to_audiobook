@@ -7,6 +7,7 @@ from pydub import AudioSegment
 
 from md_to_audiobook import cli
 from md_to_audiobook.direction import StudioPauses
+from md_to_audiobook.music import StudioMusic
 
 
 @pytest.fixture
@@ -47,6 +48,7 @@ def test_cli_defaults_and_config_precedence(tmp_path, inputs, monkeypatch):
         "dry_run": False,
         "mode": "plain",
         "studio": StudioPauses(),
+        "studio_music": StudioMusic(),
     }
     settings = cli.resolve_settings(["--config", str(config)])
     assert settings["output"] == tmp_path / "configured"
@@ -91,6 +93,13 @@ def test_missing_input_fails_before_pipeline(inputs, monkeypatch, capsys):
         'mode = "unknown"',
         'studio = "studio"',
         "[studio]\nunknown = 1",
+        '[studio]\nmusic = "auto"',
+        '[studio]\nmusic = "file"',
+        '[studio]\nmusic_file = ""',
+        "[studio]\nfade_out_ms = true",
+        "[studio]\nfade_out_ms = 0",
+        "[studio]\nfade_out_ms = -1",
+        'music = "off"',
         "[studio]\npauses = 1",
         "[studio.pauses]\nparagraph_ms = true",
         "[studio.pauses]\nparagraph_ms = -1",
@@ -162,6 +171,7 @@ def test_cli_passes_settings_to_pipeline(inputs, monkeypatch, tmp_path):
                 "dry_run": False,
                 "mode": "plain",
                 "studio_pauses": StudioPauses(),
+                "studio_music": StudioMusic(),
             },
         )
     ]
@@ -185,6 +195,9 @@ def test_help_without_model(tmp_path):
         "--config",
         "--resume",
         "--mode",
+        "--music",
+        "--music-file",
+        "--fade-out-ms",
     ):
         assert option in result.stdout
 
@@ -288,3 +301,31 @@ def test_invalid_nested_studio_config_even_when_plain_is_selected(tmp_path, inpu
                 "plain",
             ]
         )
+
+
+def test_studio_music_cli_and_toml_precedence(tmp_path, inputs, monkeypatch):
+    config = tmp_path / "studio.toml"
+    config.write_text(
+        'input = "book.md"\nspeaker = "speaker.wav"\nmode = "studio"\n'
+        '[studio]\nmusic = "file"\nmusic_file = "motif.wav"\nfade_out_ms = 900\n'
+        '[studio.pauses]\nparagraph_ms = 123\n',
+        encoding="utf-8",
+    )
+    args = ["--config", str(config)]
+    settings = cli.resolve_settings(args)
+    assert settings["studio_music"] == StudioMusic("file", tmp_path / "motif.wav", 900)
+    assert settings["studio"] == StudioPauses(paragraph_ms=123)
+    monkeypatch.chdir(tmp_path)
+    settings = cli.resolve_settings(
+        [*args, "--music-file", "other.mp3", "--fade-out-ms", "500"]
+    )
+    assert settings["studio_music"] == StudioMusic("file", Path("other.mp3"), 500)
+    settings = cli.resolve_settings([*args, "--music", "off"])
+    assert settings["studio_music"].mode == "off"
+    assert settings["studio_music"].file == tmp_path / "motif.wav"
+    calls = []
+    monkeypatch.setattr(
+        cli, "generate_audiobook", lambda *a, **k: calls.append(k) or []
+    )
+    assert cli.main(args) == 0
+    assert calls[0]["studio_music"] == StudioMusic("file", tmp_path / "motif.wav", 900)

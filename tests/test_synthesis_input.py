@@ -478,14 +478,13 @@ def test_studio_resume_mode_switch_legacy_fingerprint_and_changed_pause(
         studio_pauses=changed,
         dry_run=True,
     )
-    pending = ["Book", "Chapter 1: A", "First.", "Again."]
-    assert f"{sum(map(len, pending))} Zeichen in 4 Chunks" in capsys.readouterr().out
+    assert "0 Zeichen in 0 Chunks" in capsys.readouterr().out
     assert not model.calls and not loads
     assert (out_dir / ".md2audio-manifest.json").read_bytes() == manifest
     generate_audiobook(
         source, out_dir, **args, resume=True, mode="studio", studio_pauses=changed
     )
-    assert [text for text, _, _ in model.calls] == pending
+    assert not model.calls and not loads
     assert len(AudioSegment.from_wav(paths[0])) == pytest.approx(6940, abs=2)
     assert paths[1].read_bytes() == before
 
@@ -494,11 +493,7 @@ def test_studio_resume_mode_switch_legacy_fingerprint_and_changed_pause(
     generate_audiobook(
         source, out_dir, **args, resume=True, mode="studio", studio_pauses=changed
     )
-    assert [text for text, _, _ in model.calls] == [
-        "Chapter 2: B",
-        "Last.",
-        "You listened to: Book, written by Ada",
-    ]
+    assert not model.calls and not loads
 
     model.calls.clear()
     generate_audiobook(source, out_dir, **args, resume=True)
@@ -577,7 +572,156 @@ def test_studio_resume_after_interrupted_synthesis(tmp_path, fake_tts):
     paths = generate_audiobook(source, out_dir, **settings, resume=True)
     assert len(paths) == 2
     assert [text for text, _, _ in model.calls] == [
-        "Chapter 2: B",
         "Failure.",
         "You listened to: Book, written by Ada",
     ]
+
+
+def _write_motif(path, frequency=250):
+    Sine(frequency).to_audio_segment(duration=150, volume=-8).export(path, format="wav")
+    return path
+
+
+def test_studio_music_changes_only_boundary_tracks_and_reuses_speech(
+    tmp_path, fake_tts, capsys
+):
+    from md_to_audiobook.music import StudioMusic
+
+    model, loads = fake_tts
+    source = write_book(
+        tmp_path, "# Book\n\n## A\n\nFirst.\n\n## B\n\nMiddle.\n\n## C\n\nLast."
+    )
+    music = _write_motif(tmp_path / "music.wav")
+    out = tmp_path / "out"
+    args = {"mode": "studio", "author": "Ada", "language": "en"}
+    tracks = generate_audiobook(source, out, **args, resume=False)
+    before = [p.read_bytes() for p in tracks]
+    model.calls.clear()
+    loads.clear()
+
+    config = StudioMusic("file", music, 500)
+    generate_audiobook(
+        source, out, **args, resume=True, studio_music=config, dry_run=True
+    )
+    assert "0 Zeichen in 0 Chunks" in capsys.readouterr().out
+    assert [p.read_bytes() for p in tracks] == before
+    assert (
+        generate_audiobook(source, out, **args, resume=True, studio_music=config)
+        == tracks
+    )
+    assert not model.calls and not loads
+    assert tracks[0].read_bytes() != before[0]
+    assert tracks[1].read_bytes() == before[1]
+    assert tracks[2].read_bytes() != before[2]
+    first = AudioSegment.from_wav(tracks[0])
+    last = AudioSegment.from_wav(tracks[2])
+    assert first[1000:1100].rms > 0
+    assert first.max_dBFS == pytest.approx(-3, abs=0.1)
+    assert last[-100:-50].rms > 0
+    with_music = [p.read_bytes() for p in tracks]
+
+    # Same path, different bytes: rerender only first and last.
+    _write_motif(music, frequency=350)
+    generate_audiobook(source, out, **args, resume=True, studio_music=config)
+    changed = [p.read_bytes() for p in tracks]
+    assert changed[0] != with_music[0]
+    assert changed[1] == with_music[1]
+    assert changed[2] != with_music[2]
+    assert not model.calls and not loads
+
+    # Fade changes and disabling music also need no speech synthesis.
+    generate_audiobook(
+        source, out, **args, resume=True, studio_music=StudioMusic("file", music, 700)
+    )
+    duration = len(AudioSegment.from_wav(tracks[0]))
+    assert duration == pytest.approx(len(first) + 200, abs=2)
+    assert tracks[1].read_bytes() == before[1]
+    generate_audiobook(source, out, **args, resume=True)
+    assert [p.read_bytes() for p in tracks] == before
+    assert not model.calls and not loads
+
+
+def test_studio_music_collision_and_validation_before_synthesis(tmp_path, fake_tts):
+    from md_to_audiobook.music import StudioMusic
+    from md_to_audiobook.speech_cache import SPEECH_CACHE_NAME
+
+    model, loads = fake_tts
+    source = write_book(tmp_path, "# Book\n\nText.")
+    out = tmp_path / "out"
+    out.mkdir()
+    invalid = tmp_path / "bad.wav"
+    invalid.write_bytes(b"bad")
+    args = {"mode": "studio", "resume": True}
+    with pytest.raises(ValueError, match="Musikdatei"):
+        generate_audiobook(
+            source, out, **args, studio_music=StudioMusic("file", invalid)
+        )
+    colliding = _write_motif(out / "01_book.wav")
+    content = colliding.read_bytes()
+    with pytest.raises(ValueError, match="überschreiben"):
+        generate_audiobook(
+            source, out, **args, studio_music=StudioMusic("file", colliding)
+        )
+    assert colliding.read_bytes() == content
+    cache = out / SPEECH_CACHE_NAME
+    cache.mkdir()
+    reserved = _write_motif(cache / "motif.wav")
+    with pytest.raises(ValueError, match="reservierten"):
+        generate_audiobook(
+            source, out, **args, studio_music=StudioMusic("file", reserved)
+        )
+    assert not model.calls and not loads
+    assert not (out / ".md2audio-manifest.json").exists()
+
+
+def test_studio_corrupt_cache_rebuilds_missing_audio(tmp_path, fake_tts, capsys):
+    from md_to_audiobook.direction import StudioPauses
+    from md_to_audiobook.speech_cache import SPEECH_CACHE_NAME
+
+    model, loads = fake_tts
+    source = write_book(tmp_path, "# Book\n\nFirst.\n\nSecond.")
+    out = tmp_path / "out"
+    args = {"mode": "studio", "language": "en", "author": "Ada"}
+    generate_audiobook(source, out, **args, resume=False)
+    cache = out / SPEECH_CACHE_NAME
+    files = list(cache.glob("*.wav"))
+    assert len(files) == 4
+    files[0].write_bytes(b"truncated")
+    changed = StudioPauses(paragraph_ms=800)
+    model.calls.clear()
+    loads.clear()
+    before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    generate_audiobook(
+        source, out, **args, resume=True, dry_run=True, studio_pauses=changed
+    )
+    assert "in 1 Chunks" in capsys.readouterr().out
+    assert not model.calls and not loads
+    after = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    assert after == before
+    generate_audiobook(source, out, **args, resume=True, studio_pauses=changed)
+    assert len(model.calls) == 1
+    assert len(loads) == 1
+    assert len(AudioSegment.from_wav(files[0])) > 0
+
+    # A missing checksum is never trusted even if the WAV is readable.
+    files[1].with_suffix(".sha256").unlink()
+    model.calls.clear()
+    generate_audiobook(source, out, **args, resume=True, studio_pauses=StudioPauses())
+    assert len(model.calls) == 1
+
+
+def test_studio_music_off_and_plain_ignore_music(tmp_path, fake_tts):
+    from md_to_audiobook.music import StudioMusic
+
+    source = write_book(tmp_path, "Text.")
+    missing = tmp_path / "missing.wav"
+    # No attempt to decode a disabled file or any file in the Plain mode.
+    generate_audiobook(
+        source, tmp_path / "plain", studio_music=StudioMusic("file", missing)
+    )
+    generate_audiobook(
+        source,
+        tmp_path / "studio",
+        mode="studio",
+        studio_music=StudioMusic("off", missing),
+    )

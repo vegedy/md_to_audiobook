@@ -19,7 +19,8 @@ Hörbücher zu konvertieren.
   und Tracknummer.
 - XTTS bei Bedarf einmal je Lauf auf CPU oder CUDA laden (Standard).
 - Optionaler Studio-Modus mit gesprochenen Kapitelansagen und konfigurierbaren
-  semantischen Pausen (ohne Musik), unabhängig vom Synthese-Backend.
+  semantischen Pausen und optional lokaler Intro-/Outro-Musik, unabhängig
+  vom Synthese-Backend.
 - Optional Google Cloud Text-to-Speech mit Chirp 3 HD, WaveNet oder Neural2,
   UTF-8-begrenzten Anfragen und kostenfreiem Dry-run verwenden.
 
@@ -71,6 +72,9 @@ uv run --locked md2audio --help
 | `input` | Markdown-Datei (UTF-8; alternativ in TOML) |
 | `--backend` | `xtts` (Standard) oder `google` |
 | `--mode` | `plain` (Standard) oder `studio` |
+| `--music` | Studio: `off` (Standard) oder `file` |
+| `--music-file` | Lokale PCM-WAV-/MP3-Musikdatei bei `--music file` |
+| `--fade-out-ms` | Studio: Musik-Ausblenddauer (3000 ms) |
 | `--speaker` | Erforderliche WAV-Sprecherreferenz für XTTS (nicht für Google) |
 | `--output`, `-o` | `audio_kapitel` |
 | `--format` | `wav` oder `mp3` |
@@ -139,8 +143,9 @@ paths = generate_audiobook(
 Der bisherige Plain-Modus bleibt Standard und vertont den Text wie bisher.
 Der Studio-Modus ergänzt die Kapitelansagen und die syntaktisch bzw.
 semantisch bestimmten Pausen, ohne den eigentlichen Dokumenttext zu
-erweitern oder zusammenzufassen. Musik, Ducking, Fades und separate
-Sprach-Caches sind noch nicht implementiert.
+erweitern oder zusammenzufassen. Eine eigene Musikdatei kann Intro und Outro
+mit Ducking und Fades unterlegen. Automatische Musikgenerierung ist noch nicht
+implementiert.
 
 ### Bedienung und Regie
 
@@ -219,13 +224,98 @@ generate_audiobook(
 )
 ```
 
-`--dry-run` zählt alle vorgesehenen Sprachelemente anhand derselben
-Chunking-Funktionen wie die Synthese. `--resume` prüft zusätzlich den
-versionsgebundenen Studio-Regieplan; Änderungen an tatsächlich verwendeten
-Pausen oder am Modus führen zur Neugenerierung der betroffenen Kapitel.
-Alte Plain-Manifeste bleiben gültig. Ein separater Sprach-Cache ist noch
-nicht verfügbar; eine geänderte Pause kann somit eine erneute Synthese
-des betroffenen Kapitels erforderlich machen.
+### Eigene Musikdatei (optional)
+
+```bash
+uv run --locked --extra tts md2audio examples/bericht.md --speaker speaker.wav --mode studio --music file --music-file musik.wav --resume -o audio_studio
+uv run --locked md2audio examples/bericht.md --backend google --mode studio --music file --music-file musik.wav --dry-run --resume -o audio_studio
+```
+
+Alternativ in der TOML-Konfiguration:
+
+```toml
+mode = "studio"
+
+[studio]
+music = "file"
+music_file = "musik.wav"
+fade_out_ms = 3000
+
+[studio.pauses]
+paragraph_ms = 600
+```
+
+- `music = "off"` ist Standard und deaktiviert Musik vollständig. Mit
+  `--music off` lässt sie sich auch bei konfiguriertem Dateipfad abschalten.
+  Gültige Studio-Einstellungen werden im Plain-Modus ignoriert.
+- PCM-WAV (Mono/Stereo, 8/16/24/32 Bit) und MP3 (mit FFmpeg im PATH) werden
+  unterstützt. Verwende eine hörbare Datei von mindestens 20 ms, für ein
+  musikalisches Motiv sinnvollerweise mehrere Sekunden. Die Datei wird vor
+  TTS-Aufrufen vollständig eingelesen und decodiert, auch im Dry-run.
+  Verwende ausschließlich Musik, für deren Nutzung du berechtigt bist.
+- Das Intro beginnt mit 4 Sekunden Musik, die während der echten
+  Titelansage abgesenkt wird. Beim Outro beginnt dasselbe Motiv kurz vor
+  der Schlussansage (300 ms). Nach beiden Ansagen erfolgt ein Fade-out über
+  `fade_out_ms` (positive Ganzzahl). Kurze Motive werden mit Crossfades
+  wiederholt; lange Motive auf die benötigte Dauer zugeschnitten.
+- Die Musik liegt ausschließlich unter den Titel-/Schlussansagen, nicht
+  unter den Kapitelansagen oder dem Fließtext. Die ursprünglichen
+  semantischen Pausen bleiben erhalten. Die Musik wird gegenüber der
+  Sprachlautstärke abgesenkt und das fertige Kapitel auf maximal -3 dBFS
+  normalisiert. Kein zusätzlicher Download, Generierungsdienst oder API-Aufruf.
+- Für Musik, Regie und Export mit sehr langen Dateien wird ausreichend
+  Arbeitsspeicher benötigt. Musikgenerierung (`auto`) folgt erst in Phase 3.
+
+Auch über Python konfigurierbar:
+
+```python
+from pathlib import Path
+
+from md_to_audiobook.music import StudioMusic
+from md_to_audiobook.pipeline import generate_audiobook
+
+generate_audiobook(
+    Path("bericht.md"),
+    Path("audio_studio"),
+    speaker_wav=Path("stimme.wav"),
+    mode="studio",
+    studio_music=StudioMusic(mode="file", file=Path("musik.wav"), fade_out_ms=3000),
+    resume=True,
+)
+```
+
+### Sprachcache und Wiederaufnahme
+
+Der Studio-Modus speichert bei CLI-Läufen zusätzlich Sprachsegmente als
+WAV mit SHA-256-Prüfsummen in `.md2audio-speech-cache/` im Ausgabeordner.
+Der Cache-Schlüssel enthält die tatsächlich normalisierten TTS-Chunks,
+Sprecherdatei bzw. Backend-/Stimmparameter und eine Cache-Version, aber
+keine Regiepausen, Musik- oder Exporteinstellungen. Wiederholte identische
+Sprachelemente benötigen bei `--resume` nur eine Synthese. Fertige Kapitel
+werden weiterhin über das Manifest geprüft; der Rendering-Schlüssel
+berücksichtigt zusätzlich Musikinhalt (SHA-256), Fades und Regieplan.
+Nur der erste und letzte Track werden durch Musikänderungen invalidiert.
+
+- `--resume`: Fehlende oder beschädigte Kapitel werden aus geprüften
+  Sprachsegmenten neu gerendert; nur fehlende oder beschädigte Sprachsegmente
+  werden erneut synthetisiert. Nach einem Abbruch können auch bereits
+  erzeugte Sprachelemente eines unvollständigen Kapitels weiterverwendet werden.
+- `--no-resume` (Standard): bewusst frische Synthese und Aktualisierung des
+  Caches. Für die Python-API bleibt `resume=None` zustandslos (kein Cache,
+  kein Manifest). Plain-Manifeste und Studio-Manifeste ohne Musik aus Phase 1
+  bleiben gültig. Bei älteren Manifesten fehlen möglicherweise Sprachsegmente.
+- `--dry-run --resume` zählt nur tatsächlich fehlende normalisierte
+  TTS-Chunks, auch bei Änderungen an Pausen, Musik und Format. Der Dry-run
+  schreibt weder Cache noch Manifest oder Ausgabedateien, lädt kein
+  Sprachmodell und ruft keine Cloud-API auf.
+- Der Cache enthält lokale Sprachaufnahmen, benötigt zusätzlichen Platz
+  und wird nicht automatisch bereinigt. Das Verzeichnis darf bei Bedarf
+  manuell entfernt werden (nur wenn kein Lauf aktiv ist); vorhandene
+  gültige Kapitel bleiben erhalten. Keine Eingabedateien dort ablegen.
+  Parallele Läufe im selben Ausgabeordner werden nicht unterstützt.
+
+Das lokale monatliche Google-Zeichenlimit bleibt Gegenstand von Issue #11;
+die Dry-run-Schätzung berücksichtigt keine möglichen API-Retries.
 
 ### Hörvergleich Plain / Studio (manuell)
 
@@ -239,7 +329,8 @@ uv run --locked --extra tts md2audio examples/hoervergleich.md --speaker speaker
 Der [Fachtext](examples/hoervergleich.md) enthält mehrere Kapitel, Absätze,
 eine Unterüberschrift und eine Liste. Die Tracks beider Modi abspielen
 und insbesondere Verständlichkeit, Kapitelnennung, natürliche Pausen,
-Übergänge sowie Texttreue vergleichen. Alternativ ist das Google-Backend
+Übergänge sowie Texttreue vergleichen; bei eigener Musik zusätzlich die
+Musikbalance und Fades prüfen. Alternativ ist das Google-Backend
 mit identischer Stimme möglich; vor einem kostenpflichtigen Lauf
 `--dry-run` verwenden. Die automatisierten Tests prüfen Regie und
 Audiodauern mit Testsignalen, nicht die tatsächliche Hörqualität.

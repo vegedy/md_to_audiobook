@@ -22,7 +22,14 @@ from md_to_audiobook.direction import (
 from md_to_audiobook.google import GoogleSynthesizer
 from md_to_audiobook.manifest import MANIFEST_NAME, Manifest, file_digest, fingerprint
 from md_to_audiobook.markdown import parse_structured_markdown
+from md_to_audiobook.music import (
+    DEFAULT_STUDIO_MUSIC,
+    MUSIC_RENDER_VERSION,
+    StudioMusic,
+    load_music,
+)
 from md_to_audiobook.rendering import render_track
+from md_to_audiobook.speech_cache import SPEECH_CACHE_NAME, SpeechCache
 from md_to_audiobook.synthesis import (
     MODEL_NAME,
     Device,
@@ -100,6 +107,7 @@ def generate_audiobook(
     dry_run: bool = False,
     mode: Mode = "plain",
     studio_pauses: StudioPauses = DEFAULT_STUDIO_PAUSES,
+    studio_music: StudioMusic = DEFAULT_STUDIO_MUSIC,
 ) -> list[Path]:
     """Return exported paths in order.
 
@@ -111,6 +119,8 @@ def generate_audiobook(
         raise ValueError(f"Unbekannter Modus: {mode}")
     if not isinstance(studio_pauses, StudioPauses):
         raise TypeError("studio_pauses muss eine StudioPauses-Instanz sein")
+    if not isinstance(studio_music, StudioMusic):
+        raise TypeError("studio_music muss eine StudioMusic-Instanz sein")
     if output_format not in ("wav", "mp3"):
         raise ValueError(f"Unbekanntes Ausgabeformat: {output_format}")
     synthesizer: SynthesisBackend
@@ -147,15 +157,33 @@ def generate_audiobook(
         }
     else:
         raise ValueError("Unbekanntes Backend (xtts oder google).")
+    music_path = (
+        studio_music.file
+        if mode == "studio" and studio_music.mode == "file"
+        else None
+    )
+    music = load_music(music_path) if music_path is not None else None
     book = parse_structured_markdown(md_path.read_text(encoding="utf-8"))
     if not book.chapters:
         if dry_run:
             _report_dry_run(0, 0, backend, price_per_million)
         return []
 
-    inputs = {md_path.resolve()}
-    if speaker_wav:
-        inputs.add(speaker_wav.resolve())
+    input_paths = [
+        path for path in (md_path, speaker_wav, music_path) if path is not None
+    ]
+    inputs = {path.resolve() for path in input_paths}
+    if mode == "studio" and resume is not None:
+        cache_dir = out_dir / SPEECH_CACHE_NAME
+        if cache_dir.is_symlink() or (cache_dir.exists() and not cache_dir.is_dir()):
+            raise ValueError("Ungültiges Sprach-Cache-Verzeichnis.")
+        cache_root = cache_dir.resolve()
+        if any(
+            path.resolve().is_relative_to(cache_root)
+            or (path.parent.resolve() / path.name).is_relative_to(cache_root)
+            for path in input_paths
+        ):
+            raise ValueError("Eingabedatei liegt im reservierten Sprach-Cache.")
     if resume is not None and (out_dir / MANIFEST_NAME).resolve() in inputs:
         raise ValueError("Manifest würde eine Eingabedatei überschreiben.")
     for track, chapter in enumerate(book.chapters, start=1):
@@ -188,6 +216,16 @@ def generate_audiobook(
     )
     characters = requests = 0
     speaker_hash = file_digest(speaker_wav) if manifest and speaker_wav else None
+    cache = (
+        SpeechCache(
+            out_dir,
+            synthesizer,
+            {**synthesis_settings, "speaker": speaker_hash},
+            resume=resume,
+        )
+        if mode == "studio" and resume is not None
+        else None
+    )
     for track, chapter in enumerate(book.chapters, start=1):
         intro = book.title if track == 1 else None
         outro = None
@@ -213,6 +251,16 @@ def generate_audiobook(
         }
         if plan is not None:
             key_data.update(mode="studio", plan_version=PLAN_VERSION, plan=asdict(plan))
+        music_intro = music is not None and track == 1
+        music_outro = music is not None and track == len(book.chapters)
+        if music is not None and (music_intro or music_outro):
+            key_data["music"] = {
+                "version": MUSIC_RENDER_VERSION,
+                "sha256": music.digest,
+                "fade_out_ms": studio_music.fade_out_ms,
+                "intro": music_intro,
+                "outro": music_outro,
+            }
         key = fingerprint(key_data)
         if manifest and resume and manifest.matches(path, key):
             paths.append(path)
@@ -224,14 +272,25 @@ def generate_audiobook(
             )
             for text in speech_texts:
                 if text:
-                    chunks = synthesizer.chunks(text)
+                    chunks = (
+                        cache.pending_chunks(text)
+                        if cache
+                        else synthesizer.chunks(text)
+                    )
                     characters += sum(map(len, chunks))
                     requests += len(chunks)
             paths.append(path)
             continue
 
         if plan is not None:
-            audio = render_track(plan, synthesizer)
+            audio = render_track(
+                plan,
+                cache if cache is not None else synthesizer,
+                music=music.audio if music is not None else None,
+                intro=music_intro,
+                outro=music_outro,
+                fade_out_ms=studio_music.fade_out_ms,
+            )
         else:
             audio = AudioSegment.silent(duration=0)
             if intro:

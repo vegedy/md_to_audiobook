@@ -11,6 +11,7 @@ from pydub import AudioSegment
 
 from md_to_audiobook.direction import DEFAULT_STUDIO_PAUSES, StudioPauses
 from md_to_audiobook.google import google_settings
+from md_to_audiobook.music import DEFAULT_STUDIO_MUSIC, StudioMusic
 from md_to_audiobook.pipeline import DEFAULT_AUTHOR, generate_audiobook
 from md_to_audiobook.synthesis import LANGUAGES
 
@@ -25,8 +26,10 @@ DEFAULTS = {
     "dry_run": False,
     "mode": "plain",
     "studio": DEFAULT_STUDIO_PAUSES,
+    "studio_music": DEFAULT_STUDIO_MUSIC,
 }
 PATH_KEYS = {"input", "output", "speaker"}
+MUSIC_KEYS = {"music", "music_file", "fade_out_ms"}
 CHOICES = {
     "format": ("wav", "mp3"),
     "mode": ("plain", "studio"),
@@ -50,6 +53,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", type=Path, help="Ausgabeordner (audio_kapitel)")
     p.add_argument("--format", choices=CHOICES["format"], help="Audioformat (wav)")
     p.add_argument("--mode", choices=CHOICES["mode"], help="Vertonungsmodus (plain)")
+    p.add_argument("--music", choices=("off", "file"), help="Studio-Musik (off)")
+    p.add_argument("--music-file", type=Path, help="Lokale WAV-/MP3-Musikdatei")
+    p.add_argument("--fade-out-ms", type=int, help="Studio-Musik-Ausblenddauer (3000)")
     p.add_argument(
         "--language",
         help=f"XTTS: {', '.join(LANGUAGES)} (Standard: de); Google: Sprachcode (de-DE)",
@@ -79,10 +85,10 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def _read_studio(value: object) -> StudioPauses:
+def _read_studio(value: object, directory: Path) -> dict:
     if not isinstance(value, dict):
         raise TypeError("studio muss eine TOML-Tabelle sein")
-    unknown = value.keys() - {"pauses"}
+    unknown = value.keys() - ({"pauses"} | MUSIC_KEYS)
     if unknown:
         raise ValueError(f"Unbekannte studio-Schlüssel: {', '.join(sorted(unknown))}")
     pauses = value.get("pauses", {})
@@ -93,20 +99,36 @@ def _read_studio(value: object) -> StudioPauses:
         raise ValueError(
             f"Unbekannte studio.pauses-Schlüssel: {', '.join(sorted(unknown))}"
         )
-    return StudioPauses(**pauses)
+    result = {"studio": StudioPauses(**pauses)}
+    if "music" in value:
+        if value["music"] not in ("off", "file"):
+            raise ValueError("studio.music muss off oder file sein (auto folgt).")
+        result["music"] = value["music"]
+    if "music_file" in value:
+        path = value["music_file"]
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("studio.music_file muss eine nichtleere Zeichenkette sein")
+        result["music_file"] = directory / path
+    if "fade_out_ms" in value:
+        duration = value["fade_out_ms"]
+        if type(duration) is not int or duration <= 0:
+            raise ValueError("fade_out_ms muss eine positive Ganzzahl sein.")
+        result["fade_out_ms"] = duration
+    return result
 
 
 def read_config(path: Path) -> dict:
     with path.open("rb") as file:
         config = tomllib.load(file)
-    unknown = config.keys() - (DEFAULTS.keys() | PATH_KEYS | {"voice", "endpoint"})
+    allowed = (DEFAULTS.keys() - {"studio_music"}) | PATH_KEYS | {"voice", "endpoint"}
+    unknown = config.keys() - allowed
     if unknown:
         raise ValueError(f"Unbekannte TOML-Schlüssel: {', '.join(sorted(unknown))}")
     # Validate file syntax/types even when a CLI argument overrides a value.
+    studio = (
+        _read_studio(config.pop("studio"), path.parent) if "studio" in config else {}
+    )
     for key, value in config.items():
-        if key == "studio":
-            config[key] = _read_studio(value)
-            continue
         if key in {"resume", "dry_run"}:
             if not isinstance(value, bool):
                 raise ValueError(f"{key} muss true oder false sein")
@@ -114,7 +136,7 @@ def read_config(path: Path) -> dict:
             raise ValueError(f"{key} muss eine nichtleere Zeichenkette sein")
         if key in PATH_KEYS:
             config[key] = path.parent / value
-    return config
+    return config | studio
 
 
 def resolve_settings(args: list[str] | None = None) -> dict:
@@ -124,7 +146,12 @@ def resolve_settings(args: list[str] | None = None) -> dict:
         del options["input"]
     config_path = options.pop("config", None)
     provided = (read_config(config_path) if config_path else {}) | options
-    settings = DEFAULTS | provided
+    studio_music = StudioMusic(
+        mode=provided.pop("music", DEFAULT_STUDIO_MUSIC.mode),
+        file=provided.pop("music_file", DEFAULT_STUDIO_MUSIC.file),
+        fade_out_ms=provided.pop("fade_out_ms", DEFAULT_STUDIO_MUSIC.fade_out_ms),
+    )
+    settings = DEFAULTS | provided | {"studio_music": studio_music}
     for key, choices in CHOICES.items():
         if settings[key] not in choices:
             raise ValueError(f"Ungültiger Wert für {key}: {settings[key]}")
@@ -185,6 +212,7 @@ def main(args: list[str] | None = None) -> int:
             dry_run=settings["dry_run"],
             mode=settings["mode"],
             studio_pauses=settings["studio"],
+            studio_music=settings["studio_music"],
         )
     except KeyboardInterrupt:
         print("Abgebrochen. Mit --resume fortsetzen.", file=sys.stderr)
