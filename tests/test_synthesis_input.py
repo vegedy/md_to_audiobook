@@ -509,8 +509,11 @@ def test_studio_resume_mode_switch_legacy_fingerprint_and_changed_pause(
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg nicht installiert")
 def test_studio_mp3_retains_track_metadata(tmp_path, fake_tts):
+    from md_to_audiobook.music import StudioMusic
+
     model, _ = fake_tts
     source = write_book(tmp_path, "## A\n\nFirst.\n\n## B\n\nLast.")
+    music = _write_motif(tmp_path / "motif.wav")
     paths = generate_audiobook(
         source,
         tmp_path / "studio",
@@ -518,10 +521,11 @@ def test_studio_mp3_retains_track_metadata(tmp_path, fake_tts):
         language="en",
         mode="studio",
         output_format="mp3",
+        studio_music=StudioMusic("file", music, 500),
     )
     assert [path.name for path in paths] == ["01_a.mp3", "02_b.mp3"]
     for track, (path, title) in enumerate(zip(paths, ("A", "B"), strict=True), 1):
-        assert MP3(path).info.length > 0
+        assert MP3(path).info.length > 4
         tags = EasyID3(path)
         assert tags["title"] == [title]
         assert tags["album"] == ["book"]
