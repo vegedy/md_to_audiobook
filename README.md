@@ -309,8 +309,9 @@ Nur der erste und letzte Track werden durch Musikänderungen invalidiert.
   Caches, ohne vorhandene Cache-Einträge zu verwenden. Für die Python-API bleibt `resume=None` zustandslos (kein Cache,
   kein Manifest). Plain-Manifeste und Studio-Manifeste ohne Musik aus Phase 1
   bleiben gültig. Bisherige Sprachcache-Einträge auf Sprachelement-Ebene
-  werden bei Resume wiederverwendet, sofern das vollständige normalisierte
-  Element unverändert ist. Bei älteren Manifesten fehlt möglicherweise der
+  werden bei Resume als Fallback wiederverwendet, sofern das vollständige
+  normalisierte Element unverändert ist und nicht alle aktuellen Chunks
+  verifiziert vorliegen. Bei älteren Manifesten fehlt möglicherweise der
   Sprachcache.
 - `--dry-run --resume` zählt nur tatsächlich fehlende normalisierte
   TTS-Chunks, auch bei Änderungen an Pausen, Musik und Format. Der Dry-run

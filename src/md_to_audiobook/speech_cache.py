@@ -105,7 +105,16 @@ class SpeechCache:
         chunks = self.chunks(text)
         legacy = self._legacy_element(chunks)
         if legacy is not None:
-            return legacy
+            # A fresh run may have superseded the old assembled element. Prefer
+            # the complete verified set of current chunks, but fall back to the
+            # intact legacy recording if even one current chunk is unavailable.
+            current = []
+            for chunk in chunks:
+                audio = self._read(self._key(chunk))
+                if audio is None:
+                    return legacy
+                current.append(audio)
+            return combine_chunks(current)
         return combine_chunks(self.synthesize_chunk(chunk) for chunk in chunks)
 
     def synthesize_chunk(self, chunk: str) -> AudioSegment:
