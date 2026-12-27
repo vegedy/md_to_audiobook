@@ -6,7 +6,7 @@ from io import BytesIO
 
 from pydub import AudioSegment
 
-from md_to_audiobook.synthesis import SILENCE_BETWEEN_CHUNKS
+from md_to_audiobook.synthesis import combine_chunks
 from md_to_audiobook.text import normalized_sentences
 
 MAX_BYTES = 5000
@@ -106,10 +106,12 @@ class GoogleSynthesizer:
         return google_chunks(text, language=self.language)
 
     def synthesize(self, text: str) -> AudioSegment:
-        chunks = self.chunks(text)
-        combined = AudioSegment.silent(duration=0)
-        if not chunks:
-            return combined
+        return combine_chunks(
+            self.synthesize_chunk(chunk) for chunk in self.chunks(text)
+        )
+
+    def synthesize_chunk(self, chunk: str) -> AudioSegment:
+        """Synthesize one already normalized API request, without adding a pause."""
         try:
             from google.api_core import exceptions as api_errors
             from google.auth import exceptions as auth_errors
@@ -124,37 +126,32 @@ class GoogleSynthesizer:
                 self._client = texttospeech.TextToSpeechClient(
                     client_options={"api_endpoint": self.endpoint}
                 )
-            for index, chunk in enumerate(chunks):
-                request = {
-                    "input": {"text": chunk},
-                    "voice": {"language_code": self.language, "name": self.voice},
-                    "audio_config": {
-                        "audio_encoding": texttospeech.AudioEncoding.LINEAR16
-                    },
-                }
-                # Disable SDK retries; there are at most three attempts per chunk.
-                for attempt in range(3):
-                    try:
-                        response = self._client.synthesize_speech(
-                            request=request, retry=None, timeout=60
-                        )
-                        break
-                    except (
-                        api_errors.ServiceUnavailable,
-                        api_errors.InternalServerError,
-                        api_errors.DeadlineExceeded,
-                    ):
-                        if attempt == 2:
-                            raise
-                        time.sleep(2**attempt)
-                # LINEAR16 responses include a WAV header.
-                with BytesIO(response.audio_content) as wav:
-                    audio = AudioSegment.from_wav(wav)
-                if not len(audio):
-                    raise ValueError("empty audio")
-                if index:
-                    combined += AudioSegment.silent(duration=SILENCE_BETWEEN_CHUNKS)
-                combined += audio
+            request = {
+                "input": {"text": chunk},
+                "voice": {"language_code": self.language, "name": self.voice},
+                "audio_config": {"audio_encoding": texttospeech.AudioEncoding.LINEAR16},
+            }
+            # Disable SDK retries; there are at most three attempts per chunk.
+            for attempt in range(3):
+                try:
+                    response = self._client.synthesize_speech(
+                        request=request, retry=None, timeout=60
+                    )
+                    break
+                except (
+                    api_errors.ServiceUnavailable,
+                    api_errors.InternalServerError,
+                    api_errors.DeadlineExceeded,
+                ):
+                    if attempt == 2:
+                        raise
+                    time.sleep(2**attempt)
+            # LINEAR16 responses include a WAV header.
+            with BytesIO(response.audio_content) as wav:
+                audio = AudioSegment.from_wav(wav)
+            if not len(audio):
+                raise ValueError("empty audio")
+            return audio
         except (auth_errors.GoogleAuthError, api_errors.Unauthenticated):
             raise RuntimeError(
                 "Google-Authentifizierung fehlgeschlagen. ADC einrichten "
@@ -177,4 +174,3 @@ class GoogleSynthesizer:
         except Exception:  # noqa: BLE001
             # Do not log request/response bodies, auth details or SDK error strings.
             raise RuntimeError("Google TTS: Client- oder Audiofehler.") from None
-        return combined
