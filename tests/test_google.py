@@ -404,7 +404,9 @@ def test_studio_fresh_run_reuses_only_new_speech_segments(tmp_path, cloud, capsy
         client.synthesize_speech.reset_mock()
         factory.reset_mock()
         generate_audiobook(source, out, **settings, dry_run=True)
-        assert f"{sum(map(len, expected))} Zeichen in 3 Chunks" in capsys.readouterr().out
+        assert (
+            f"{sum(map(len, expected))} Zeichen in 3 Chunks" in capsys.readouterr().out
+        )
         factory.assert_not_called()
         generate_audiobook(source, out, **settings)
         assert texts(client) == expected
