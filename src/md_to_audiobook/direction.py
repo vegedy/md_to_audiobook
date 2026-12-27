@@ -102,9 +102,12 @@ def _roman_announcement(heading: str) -> str | None:
     # Without a label or delimiter, uppercase numerals are less ambiguous.
     # Do not mistake headings such as "C Programming" for chapter 100.
     following = heading[match.end() : match.end() + 1]
-    if not match["label"] and following.isspace():
-        if not token.isupper() or numeral in {"L", "C", "D", "M"}:
-            return None
+    if (
+        not match["label"]
+        and following.isspace()
+        and (not token.isupper() or numeral in {"L", "C", "D", "M"})
+    ):
+        return None
     if not token.isupper() and not token.islower():
         return None
     values = [_ROMAN_VALUES[character] for character in numeral]
