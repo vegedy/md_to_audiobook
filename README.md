@@ -262,8 +262,10 @@ paragraph_ms = 600
 - Die Musik liegt ausschließlich unter den Titel-/Schlussansagen, nicht
   unter den Kapitelansagen oder dem Fließtext. Die ursprünglichen
   semantischen Pausen bleiben erhalten. Die Musik wird zeitabhängig gegenüber
-  der lokalen Sprachlautstärke abgesenkt (geglättete Pegelhüllkurve) und das
-  fertige Kapitel auf maximal -3 dBFS normalisiert. Kein zusätzlicher Download, Generierungsdienst oder API-Aufruf.
+  der lokalen Sprachlautstärke abgesenkt (geglättete Pegelhüllkurve). Nach dem
+  Sprachende erholt sich der Musikpegel vor dem Ausblenden innerhalb der
+  konfigurierten Ausblenddauer. Das fertige Kapitel wird auf maximal -3 dBFS
+  normalisiert. Kein zusätzlicher Download, Generierungsdienst oder API-Aufruf.
 - Für Musik, Regie und Export mit sehr langen Dateien wird ausreichend
   Arbeitsspeicher benötigt. Musikgenerierung (`auto`) folgt erst in Phase 3.
 

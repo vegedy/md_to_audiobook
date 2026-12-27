@@ -37,9 +37,18 @@ def _duck_music(
     if not windows:
         return bed.apply_gain(-DUCK_MARGIN_DB), -DUCK_MARGIN_DB, -DUCK_MARGIN_DB
 
+    # Digital silence after the last voiced window is not a speech pause.
+    # Let the music recover there, while retaining the stronger ducking in
+    # internal pauses (e.g. between synthesis chunks).
+    last_voiced = next(
+        (index for index in reversed(range(len(windows))) if windows[index][0].rms),
+        -1,
+    )
     limits = []
-    for voice, music in windows:
-        if not voice.rms:
+    for index, (voice, music) in enumerate(windows):
+        if index > last_voiced:
+            gain = -DUCK_MARGIN_DB
+        elif not voice.rms:
             gain = DUCK_SILENCE_DB
         elif not music.rms:
             gain = -DUCK_MARGIN_DB
@@ -80,6 +89,21 @@ def _duck_music(
     )
 
 
+def _fade_tail(tail: AudioSegment, end_gain: float) -> AudioSegment:
+    """Recover to an audible music level, then fade within the allotted tail."""
+    duration = len(tail)
+    if not duration:
+        return tail
+    release = min(DUCK_MS, duration // 2) if end_gain < -DUCK_MARGIN_DB else 0
+    if not release:
+        return tail.apply_gain(end_gain).fade_out(duration)
+    # Match the gain at the speech boundary, without jumping the music level.
+    # Even for very quiet final words the fade then starts at the nominal level.
+    return tail.fade(
+        from_gain=end_gain, to_gain=-DUCK_MARGIN_DB, start=0, duration=release
+    ).fade_out(duration - release)
+
+
 def _music_cue(
     speech: AudioSegment,
     music: AudioSegment,
@@ -101,7 +125,7 @@ def _music_cue(
     else:
         opening = opening.apply_gain(start_gain).fade_in(lead)
     middle = speech.overlay(under)
-    tail = bed[lead + len(speech) :].apply_gain(end_gain).fade_out(fade_out)
+    tail = _fade_tail(bed[lead + len(speech) :], end_gain)
     return opening + middle + tail
 
 

@@ -144,3 +144,45 @@ def test_ducking_preserves_length_with_different_sample_rates(duration):
     assert len(ducked) == len(bed)
     assert ducked.channels == 2
     assert ducked.frame_rate == 48000
+
+
+@pytest.mark.parametrize("intro", [True, False])
+@pytest.mark.parametrize("ending", ["silence", "quiet"])
+def test_music_tail_recovers_after_speech_without_masking_it(intro, ending):
+    from md_to_audiobook.rendering import _music_cue
+
+    voice = Sine(1000).to_audio_segment(duration=500, volume=-6)
+    if ending == "silence":
+        voice += AudioSegment.silent(duration=150, frame_rate=44100)
+    else:
+        voice += Sine(1000).to_audio_segment(duration=250, volume=-42)
+    music = Sine(250).to_audio_segment(duration=8000, volume=-12)
+    lead = INTRO_LEAD_MS if intro else OUTRO_LEAD_MS
+    fade = 3000
+    cue = _music_cue(voice, music, lead=lead, fade_out=fade, intro=intro)
+    tail = cue[lead + len(voice) :]
+
+    assert len(cue) == pytest.approx(lead + len(voice) + fade, abs=1)
+    # A quiet final word/synthetic trailing silence must not mute the whole fade.
+    assert tail[250:500].dBFS > -35
+    assert tail[-50:].rms < tail[250:500].rms / 10
+    last_voice = cue[lead + 500 : lead + len(voice)]
+    if ending == "quiet":
+        # The recovery starts only after the actual quiet speech.
+        assert last_voice.dBFS == pytest.approx(voice[500:].dBFS, abs=0.5)
+        assert tail[:20].rms < tail[150:200].rms
+    else:
+        # The trailing silent padding can already carry the music.
+        assert last_voice[-50:].dBFS > -35
+    assert cue.max_dBFS < -3
+
+
+@pytest.mark.parametrize("fade", [1, 50, 500])
+def test_music_tail_respects_short_configured_fades(fade):
+    from md_to_audiobook.rendering import _music_cue
+
+    speech = Sine(1000).to_audio_segment(duration=500, volume=-6)
+    speech += Sine(1000).to_audio_segment(duration=250, volume=-42)
+    music = Sine(250).to_audio_segment(duration=2000, volume=-12)
+    cue = _music_cue(speech, music, lead=OUTRO_LEAD_MS, fade_out=fade, intro=False)
+    assert len(cue) == pytest.approx(OUTRO_LEAD_MS + len(speech) + fade, abs=1)
