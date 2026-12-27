@@ -12,6 +12,7 @@ from md_to_audiobook.direction import (
     chapter_announcement,
 )
 from md_to_audiobook.markdown import parse_structured_markdown
+from md_to_audiobook.text import text_to_chunks
 
 
 def plan(markdown, *, language="de", pauses=DEFAULT_STUDIO_PAUSES):
@@ -101,12 +102,13 @@ def test_language_and_filename_fallback(language, intro, heading, outro):
         "1. Grundlagen",
         "1 Grundlagen",
         "2.1: Grundlagen",
-        "III. Grundlagen",
         "Kapitel 1: Grundlagen",
         "Kapitel eins",
         "Kapitel dreiundzwanzig: Grundlagen",
+        "Kapitel hundert",
+        "Kapitel einhundertdreiundzwanzig",
+        "Kapitel zweitausendvierhundertacht",
         "Erstes Kapitel: Grundlagen",
-        "Chapter IV: Basics",
         "Chapter twenty-one",
         "Chapter No. 3",
         "Kapitel Nr. 3",
@@ -117,6 +119,40 @@ def test_language_and_filename_fallback(language, intro, heading, outro):
 def test_preserve_existing_numbering(heading):
     assert chapter_announcement(heading, 4, "de") == heading
     assert chapter_announcement(heading, 4, "en") == heading
+
+
+@pytest.mark.parametrize(
+    ("heading", "expected"),
+    [
+        ("III. Grundlagen", "3. Grundlagen"),
+        ("IV Grundlagen", "4 Grundlagen"),
+        ("II", "2"),
+        ("iv. Grundlagen", "4. Grundlagen"),
+        ("Chapter IV: Basics", "Chapter 4: Basics"),
+        ("Kapitel Nr. XLII: Grundlagen", "Kapitel Nr. 42: Grundlagen"),
+        ("IX. Kapitel", "9. Kapitel"),
+    ],
+)
+def test_roman_chapter_number_is_decimal_in_speech(heading, expected):
+    for language in ("de", "en"):
+        assert chapter_announcement(heading, 1, language) == expected
+    assert chapter_announcement(heading, 1, "fr-FR") == heading
+    (single,) = plan(f"# Buch\n\n## {heading}\n\nAbsatz.")
+    assert single.speech_texts[1] == expected
+
+
+@pytest.mark.parametrize(
+    "heading", ["C Programming", "Kapitel ein Überblick", "IIII Text"]
+)
+def test_non_numbered_heading_is_numbered(heading):
+    assert chapter_announcement(heading, 1, "de") == f"Kapitel 1: {heading}"
+
+
+def test_roman_chapter_number_survives_german_normalization():
+    (single,) = plan("# Buch\n\n## Kapitel IV: Grundlagen\n\nAbsatz.")
+    assert text_to_chunks(single.speech_texts[1], language="de") == [
+        "Kapitel 4: Grundlagen"
+    ]
 
 
 def test_numbered_heading_without_title_and_without_h2():

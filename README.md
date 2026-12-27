@@ -158,7 +158,10 @@ uv run --locked md2audio examples/bericht.md --backend google --mode studio --dr
   auf Englisch als „Introduction“ angesagt und nicht nummeriert.
 - Nichtleere H2-Kapitel werden ab eins gezählt; bereits erkennbare arabische,
   römische oder ausgeschriebene Kapitelnummern werden nicht zusätzlich
-  angesagt. Ohne H2 gibt es keine weitere künstliche Kapitelansage.
+  angesagt. Römische Nummern werden für die Sprachausgabe bei deutschen und
+  englischen Ansagen in arabische Ziffern umgewandelt; Überschriften in
+  Dateinamen und Metadaten bleiben unverändert. Ohne H2 gibt es keine weitere
+  künstliche Kapitelansage.
 - Deutsche und englische Kapitel- und Schlussansagen berücksichtigen
   auch regionale Sprachcodes (z. B. `en-US`, `de-DE`). Andere Sprachen
   sprechen nur vorhandene Kapitelüberschriften; der neutrale Abschluss

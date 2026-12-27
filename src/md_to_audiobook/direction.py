@@ -51,29 +51,68 @@ class TrackPlan:
         )
 
 
-# Recognize common Arabic/Roman chapter numbering and written DE/EN numbers.
-_NUMBER_PREFIX = re.compile(
-    r"^(?:\d+(?:[.-]\d+)*(?:[.):\-–—]|\s|$)|[IVXLCDM]+[.):\-–—])"
-)
-_NAMED_NUMBER = re.compile(
-    r"^(?:kapitel|chapter)\s+(?:(?:nr|no)\.?\s+)?(?:"
-    r"\d+(?:[.-]\d+)*|[ivxlcdm]+|"
-    r"eins|ein|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf|"
+# Recognize Arabic and written DE/EN chapter numbering.
+_NUMBER_PREFIX = re.compile(r"^\d+(?:[.-]\d+)*(?:[.):\-–—]|\s|$)")
+_GERMAN_UNIT = r"(?:ein|zwei|drei|vier|fünf|sechs|sieben|acht|neun)"
+_GERMAN_UNDER_HUNDRED = (
+    r"(?:eins|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf|"
     r"(?:drei|vier|fünf|sech|sieb|acht|neun)zehn|"
-    r"(?:(?:ein|zwei|drei|vier|fünf|sechs|sieben|acht|neun)und)?"
-    r"(?:zwanzig|dreißig|vierzig|fünfzig|sechzig|siebzig|achtzig|neunzig)|"
+    rf"(?:{_GERMAN_UNIT}und)?"
+    r"(?:zwanzig|dreißig|vierzig|fünfzig|sechzig|siebzig|achtzig|neunzig))"
+)
+_GERMAN_HUNDREDS = rf"(?:{_GERMAN_UNIT}?hundert)"
+_GERMAN_NUMBER = (
+    rf"(?:{_GERMAN_UNIT}?tausend{_GERMAN_HUNDREDS}?{_GERMAN_UNDER_HUNDRED}?|"
+    rf"{_GERMAN_HUNDREDS}{_GERMAN_UNDER_HUNDRED}?|{_GERMAN_UNDER_HUNDRED})"
+)
+_CHAPTER_LABEL = r"(?:kapitel|chapter)\s+(?:(?:nr|no)\.?\s+)?"
+_NAMED_NUMBER = re.compile(
+    rf"^{_CHAPTER_LABEL}(?:\d+(?:[.-]\d+)*|{_GERMAN_NUMBER}|"
     r"one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
     r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
-    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand"
     r")\b",
     re.IGNORECASE,
 )
 _ORDINAL_CHAPTER = re.compile(
-    r"^(?:\d+(?:\.|st|nd|rd|th)|[ivxlcdm]+\.|erstes|zweites|drittes|viertes|fünftes|sechstes|"
+    r"^(?:\d+(?:\.|st|nd|rd|th)|erstes|zweites|drittes|viertes|fünftes|sechstes|"
     r"siebtes|achtes|neuntes|zehntes|first|second|third|fourth|fifth|sixth|"
     r"seventh|eighth|ninth|tenth)\s+(?:kapitel|chapter)\b",
     re.IGNORECASE,
 )
+_ROMAN_HEADING = re.compile(
+    rf"^(?P<label>{_CHAPTER_LABEL})?(?P<number>[ivxlcdm]+)(?=[.):\-–—]|\s|$)",
+    re.IGNORECASE,
+)
+_ROMAN_NUMBER = re.compile(
+    r"M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})"
+)
+_ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+
+
+def _roman_announcement(heading: str) -> str | None:
+    """Convert explicit Roman numbering to decimal for reliable speech synthesis."""
+    match = _ROMAN_HEADING.match(heading)
+    if not match:
+        return None
+    token = match["number"]
+    numeral = token.upper()
+    if not _ROMAN_NUMBER.fullmatch(numeral):
+        return None
+    # Without a label or delimiter, uppercase numerals are less ambiguous.
+    # Do not mistake headings such as "C Programming" for chapter 100.
+    following = heading[match.end() : match.end() + 1]
+    if not match["label"] and following.isspace():
+        if not token.isupper() or numeral in {"L", "C", "D", "M"}:
+            return None
+    if not token.isupper() and not token.islower():
+        return None
+    values = [_ROMAN_VALUES[character] for character in numeral]
+    number = sum(
+        -value if index + 1 < len(values) and value < values[index + 1] else value
+        for index, value in enumerate(values)
+    )
+    return f"{heading[: match.start('number')]}{number}{heading[match.end('number') :]}"
 
 
 def _language_base(language: str) -> str:
@@ -81,10 +120,13 @@ def _language_base(language: str) -> str:
 
 
 def chapter_announcement(heading: str, number: int, language: str) -> str:
-    """Preserve explicit numbering; otherwise number in the selected language."""
+    """Preserve explicit chapter numbers; otherwise number in the selected language."""
     base = _language_base(language)
     if base not in {"de", "en"}:
         return heading
+    roman = _roman_announcement(heading)
+    if roman is not None:
+        return roman
     if (
         _NUMBER_PREFIX.match(heading)
         or _NAMED_NUMBER.match(heading)
