@@ -151,7 +151,8 @@ def _block_pause(before: TextBlock, after: TextBlock, pauses: StudioPauses) -> i
     if BlockKind.SUBHEADING in (before.kind, after.kind):
         return pauses.subheading_ms
     if (
-        before.kind == after.kind == BlockKind.LIST_ITEM
+        before.list_item_id is not None
+        and after.list_item_id is not None
         and before.list_item_id != after.list_item_id
     ):
         return pauses.list_item_ms

@@ -34,7 +34,7 @@ class BlockKind(StrEnum):
 class TextBlock:
     kind: BlockKind
     text: str
-    # Paragraphs within one (possibly nested) list item share an identity.
+    # All blocks within one (possibly nested) list item share an identity.
     list_item_id: int | None = None
 
 
@@ -216,7 +216,7 @@ def parse_structured_markdown(markdown: str) -> StructuredBook:
                 text = " ".join(" ".join(html.parts).split())
             # Fenced and indented code blocks, images and rules add no text.
             if text:
-                item = list_items[-1] if kind == BlockKind.LIST_ITEM else None
+                item = list_items[-1] if list_items else None
                 blocks.append(TextBlock(kind, text, item))
         i += 1
 

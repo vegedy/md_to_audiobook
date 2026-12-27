@@ -223,3 +223,24 @@ def test_multiple_paragraphs_in_same_list_item_use_paragraph_pause():
         Pause(2200),
         Speech("You listened to: Book, written by Ada"),
     )
+
+
+@pytest.mark.parametrize(
+    ("markdown", "expected_pauses"),
+    [
+        ("- <div>First</div>\n- Second.", [2200, 400, 2200]),
+        ("- First.\n- <div>Second</div>", [2200, 400, 2200]),
+        (
+            "- First.\n\n  <div>Continuation</div>\n\n- Second.",
+            [2200, 600, 400, 2200],
+        ),
+        (
+            "- ### Heading\n\n  <div>First</div>\n\n- Second.",
+            [2200, 1200, 400, 2200],
+        ),
+    ],
+)
+def test_list_pauses_follow_item_identity_across_block_kinds(markdown, expected_pauses):
+    (single,) = plan(f"# Book\n\n{markdown}", language="en")
+    pauses = [e.duration_ms for e in single.elements if isinstance(e, Pause)]
+    assert pauses == expected_pauses

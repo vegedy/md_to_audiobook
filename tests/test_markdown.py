@@ -264,3 +264,17 @@ def test_structured_book_distinguishes_unnamed_h2_from_no_h2():
     book = parse_structured_markdown("# Book\n\nA paragraph.")
     assert not book.has_chapters
     assert book.chapters[0].heading is None
+
+
+def test_structured_list_item_identity_for_html_and_paragraphs():
+    from md_to_audiobook.markdown import BlockKind, TextBlock, parse_structured_markdown
+
+    markdown = "- First.\n\n  <div>Continuation</div>\n\n- Second."
+    book = parse_structured_markdown(markdown)
+    assert book.chapters[0].blocks == (
+        TextBlock(BlockKind.LIST_ITEM, "First.", 1),
+        TextBlock(BlockKind.TEXT, "Continuation", 1),
+        TextBlock(BlockKind.LIST_ITEM, "Second.", 2),
+    )
+    plain = parse_markdown(markdown)
+    assert plain.chapters[0].text == "First.\n\nContinuation\n\nSecond."
