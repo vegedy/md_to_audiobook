@@ -481,6 +481,11 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/7a/f0/f735cbd6be62225e1ad0672eb96840dee2513dbe3ade2b69d69050abf0de/google_auth-2.63.7-py3-none-any.whl", hash = "sha256:f16b9bebc3ce358cbc1196d2ce052c8aad0742a0ab869ec07f85de586abb6058", size = 283441, upload-time = "2026-12-15T19:15:47.048Z" },
 ]
 
+[package.optional-dependencies]
+requests = [
+    { name = "requests" },
+]
+
 [[package]]
 name = "google-cloud-texttospeech"
 version = "2.38.0"
@@ -819,6 +824,7 @@ dependencies = [
 
 [package.optional-dependencies]
 google = [
+    { name = "google-auth", extra = ["requests"] },
     { name = "google-cloud-texttospeech" },
 ]
 tts = [
@@ -837,6 +843,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "coqui-tts", extras = ["codec"], marker = "extra == 'tts'" },
+    { name = "google-auth", extras = ["requests"], marker = "extra == 'google'", specifier = ">=2,<3" },
     { name = "google-cloud-texttospeech", marker = "extra == 'google'", specifier = ">=2.38,<3" },
     { name = "markdown-it-py", specifier = ">=4.4.0" },
     { name = "mdit-py-plugins", specifier = ">=0.8.0" },

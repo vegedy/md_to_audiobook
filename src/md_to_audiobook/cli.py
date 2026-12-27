@@ -11,7 +11,11 @@ from pydub import AudioSegment
 
 from md_to_audiobook.direction import DEFAULT_STUDIO_PAUSES, StudioPauses
 from md_to_audiobook.google import google_settings
-from md_to_audiobook.music import DEFAULT_STUDIO_MUSIC, StudioMusic
+from md_to_audiobook.music import (
+    DEFAULT_STUDIO_MUSIC,
+    StudioMusic,
+    validate_google_project,
+)
 from md_to_audiobook.pipeline import DEFAULT_AUTHOR, generate_audiobook
 from md_to_audiobook.synthesis import LANGUAGES
 
@@ -29,7 +33,15 @@ DEFAULTS = {
     "studio_music": DEFAULT_STUDIO_MUSIC,
 }
 PATH_KEYS = {"input", "output", "speaker"}
-MUSIC_KEYS = {"music", "music_file", "fade_out_ms"}
+MUSIC_KEYS = {
+    "music",
+    "music_file",
+    "fade_out_ms",
+    "music_backend",
+    "music_device",
+    "music_style",
+    "google",
+}
 CHOICES = {
     "format": ("wav", "mp3"),
     "mode": ("plain", "studio"),
@@ -53,7 +65,19 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", type=Path, help="Ausgabeordner (audio_kapitel)")
     p.add_argument("--format", choices=CHOICES["format"], help="Audioformat (wav)")
     p.add_argument("--mode", choices=CHOICES["mode"], help="Vertonungsmodus (plain)")
-    p.add_argument("--music", choices=("off", "file"), help="Studio-Musik (off)")
+    p.add_argument(
+        "--music", choices=("off", "file", "auto"), help="Studio-Musik (off)"
+    )
+    p.add_argument(
+        "--music-backend", choices=("local", "google"), help="Musikgenerierung (local)"
+    )
+    p.add_argument(
+        "--music-device",
+        choices=("auto", "cpu", "cuda"),
+        help="Lokales Musik-Rechengerät (auto: CPU)",
+    )
+    p.add_argument("--music-style", help="Manueller Musikstil (englisch empfohlen)")
+    p.add_argument("--music-google-project", help="Google-Cloud-Projekt für Lyria")
     p.add_argument("--music-file", type=Path, help="Lokale WAV-/MP3-Musikdatei")
     p.add_argument("--fade-out-ms", type=int, help="Studio-Musik-Ausblenddauer (3000)")
     p.add_argument(
@@ -101,8 +125,8 @@ def _read_studio(value: object, directory: Path) -> dict:
         )
     result = {"studio": StudioPauses(**pauses)}
     if "music" in value:
-        if value["music"] not in ("off", "file"):
-            raise ValueError("studio.music muss off oder file sein (auto folgt).")
+        if value["music"] not in ("off", "file", "auto"):
+            raise ValueError("studio.music muss off, file oder auto sein.")
         result["music"] = value["music"]
     if "music_file" in value:
         path = value["music_file"]
@@ -114,6 +138,32 @@ def _read_studio(value: object, directory: Path) -> dict:
         if type(duration) is not int or duration <= 0:
             raise ValueError("fade_out_ms muss eine positive Ganzzahl sein.")
         result["fade_out_ms"] = duration
+    for key, choices in (
+        ("music_backend", ("local", "google")),
+        ("music_device", ("auto", "cpu", "cuda")),
+    ):
+        if key in value:
+            if value[key] not in choices:
+                raise ValueError(f"Ungültiger Wert für studio.{key}: {value[key]}")
+            result[key] = value[key]
+    if "music_style" in value:
+        style = value["music_style"]
+        if not isinstance(style, str) or not style.strip():
+            raise ValueError(
+                "studio.music_style muss eine nichtleere Zeichenkette sein."
+            )
+        result["music_style"] = style
+    if "google" in value:
+        google = value["google"]
+        if not isinstance(google, dict):
+            raise TypeError("studio.google muss eine TOML-Tabelle sein.")
+        unknown = google.keys() - {"project"}
+        if unknown:
+            raise ValueError(
+                f"Unbekannte studio.google-Schlüssel: {', '.join(sorted(unknown))}"
+            )
+        if "project" in google:
+            result["music_google_project"] = validate_google_project(google["project"])
     return result
 
 
@@ -150,6 +200,12 @@ def resolve_settings(args: list[str] | None = None) -> dict:
         mode=provided.pop("music", DEFAULT_STUDIO_MUSIC.mode),
         file=provided.pop("music_file", DEFAULT_STUDIO_MUSIC.file),
         fade_out_ms=provided.pop("fade_out_ms", DEFAULT_STUDIO_MUSIC.fade_out_ms),
+        backend=provided.pop("music_backend", DEFAULT_STUDIO_MUSIC.backend),
+        device=provided.pop("music_device", DEFAULT_STUDIO_MUSIC.device),
+        style=provided.pop("music_style", DEFAULT_STUDIO_MUSIC.style),
+        google_project=provided.pop(
+            "music_google_project", DEFAULT_STUDIO_MUSIC.google_project
+        ),
     )
     settings = DEFAULTS | provided | {"studio_music": studio_music}
     for key, choices in CHOICES.items():

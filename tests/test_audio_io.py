@@ -85,3 +85,45 @@ def test_unsigned_8bit_pcm_roundtrip():
         decoded = read_pcm_wav(wav.getvalue())
     assert decoded.raw_data == original.raw_data
     assert isinstance(decoded, AudioSegment)
+
+
+def _float_wav(samples, extensible=False):
+    import struct
+
+    fmt = struct.pack("<HHIIHH", 0xFFFE if extensible else 3, 1, 8000, 32000, 4, 32)
+    if extensible:
+        fmt += struct.pack("<HHI", 22, 32, 0) + bytes.fromhex(
+            "0300000000001000800000aa00389b71"
+        )
+    data = struct.pack("<" + "f" * len(samples), *samples)
+    chunks = (
+        b"fmt "
+        + struct.pack("<I", len(fmt))
+        + fmt
+        + b"data"
+        + struct.pack("<I", len(data))
+        + data
+    )
+    return b"RIFF" + struct.pack("<I", len(chunks) + 4) + b"WAVE" + chunks
+
+
+@pytest.mark.parametrize("extensible", [False, True])
+def test_generated_float_wav_conversion(extensible):
+    from md_to_audiobook.audio_io import normalize_generated_wav
+
+    data = _float_wav([0.0, 0.5, -0.5, 1.1, -1.1], extensible=extensible)
+    result = normalize_generated_wav(data)
+    wav = read_pcm_wav(result)
+    assert wav.sample_width == 2 and wav.channels == 1 and wav.frame_rate == 8000
+    assert list(wav.get_array_of_samples()) == [0, 16384, -16384, 32767, -32767]
+    assert normalize_generated_wav(result) == result
+
+
+@pytest.mark.parametrize(
+    "data", [_float_wav([float("nan")]), _float_wav([0.5])[:-1], b"bad"]
+)
+def test_generated_float_wav_rejects_bad_data(data):
+    from md_to_audiobook.audio_io import normalize_generated_wav
+
+    with pytest.raises(ValueError):
+        normalize_generated_wav(data)

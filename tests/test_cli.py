@@ -93,7 +93,7 @@ def test_missing_input_fails_before_pipeline(inputs, monkeypatch, capsys):
         'mode = "unknown"',
         'studio = "studio"',
         "[studio]\nunknown = 1",
-        '[studio]\nmusic = "auto"',
+        '[studio]\nmusic = "unknown"',
         '[studio]\nmusic = "file"',
         '[studio]\nmusic_file = ""',
         "[studio]\nfade_out_ms = true",
@@ -329,3 +329,63 @@ def test_studio_music_cli_and_toml_precedence(tmp_path, inputs, monkeypatch):
     )
     assert cli.main(args) == 0
     assert calls[0]["studio_music"] == StudioMusic("file", tmp_path / "motif.wav", 900)
+
+
+def test_auto_music_configuration_and_cli_precedence(tmp_path, inputs):
+    source, speaker = inputs
+    config = tmp_path / "auto.toml"
+    config.write_text(
+        f'input = "{source.name}"\nspeaker = "{speaker.name}"\nmode = "studio"\n'
+        '[studio]\nmusic = "auto"\nmusic_backend = "google"\n'
+        'music_device = "cuda"\nmusic_style = "piano"\n'
+        '[studio.google]\nproject = "test-project"\n',
+        encoding="utf-8",
+    )
+    args = ["--config", str(config)]
+    settings = cli.resolve_settings(args)
+    assert settings["studio_music"] == StudioMusic(
+        "auto",
+        backend="google",
+        device="cuda",
+        style="piano",
+        google_project="test-project",
+    )
+    settings = cli.resolve_settings(
+        [
+            *args,
+            "--music-backend",
+            "local",
+            "--music-device",
+            "cpu",
+            "--music-style",
+            "ambient",
+            "--music-google-project",
+            "other-project",
+        ]
+    )
+    assert settings["studio_music"] == StudioMusic(
+        "auto",
+        backend="local",
+        device="cpu",
+        style="ambient",
+        google_project="other-project",
+    )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        '[studio]\nmusic_backend = "other"',
+        '[studio]\nmusic_device = "gpu"',
+        '[studio]\nmusic_style = ""',
+        "[studio]\nmusic_style = 12",
+        '[studio]\ngoogle = "project"',
+        '[studio.google]\nunknown = "x"',
+        '[studio.google]\nproject = "a/b"',
+    ],
+)
+def test_invalid_auto_music_configuration(tmp_path, config):
+    path = tmp_path / "config.toml"
+    path.write_text(config, encoding="utf-8")
+    with pytest.raises((TypeError, ValueError)):
+        cli.read_config(path)

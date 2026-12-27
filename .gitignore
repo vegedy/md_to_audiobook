@@ -17,5 +17,6 @@ audio_kapitel/
 *.m4b
 .md2audio-manifest.json
 .md2audio-speech-cache/
+.md2audio-music-cache/
 
 .uv-cache/

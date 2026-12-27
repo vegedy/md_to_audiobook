@@ -19,7 +19,7 @@ Hörbücher zu konvertieren.
   und Tracknummer.
 - XTTS bei Bedarf einmal je Lauf auf CPU oder CUDA laden (Standard).
 - Optionaler Studio-Modus mit gesprochenen Kapitelansagen und konfigurierbaren
-  semantischen Pausen und optional lokaler Intro-/Outro-Musik, unabhängig
+  semantischen Pausen und optional eigener oder automatisch generierter Intro-/Outro-Musik, unabhängig
   vom Synthese-Backend.
 - Optional Google Cloud Text-to-Speech mit Chirp 3 HD, WaveNet oder Neural2,
   UTF-8-begrenzten Anfragen und kostenfreiem Dry-run verwenden.
@@ -72,7 +72,11 @@ uv run --locked md2audio --help
 | `input` | Markdown-Datei (UTF-8; alternativ in TOML) |
 | `--backend` | `xtts` (Standard) oder `google` |
 | `--mode` | `plain` (Standard) oder `studio` |
-| `--music` | Studio: `off` (Standard) oder `file` |
+| `--music` | Studio: `off` (Standard), `file` oder `auto` |
+| `--music-backend` | Automatische Musik: `local` (Standard) oder `google` |
+| `--music-device` | Lokales Musik-Rechengerät: `auto` (CPU), `cpu`, `cuda` |
+| `--music-style` | Manueller Musikstil (englisch empfohlen) |
+| `--music-google-project` | Google-Cloud-Projekt-ID für Lyria, alternativ Umgebungsvariable `GOOGLE_CLOUD_PROJECT` |
 | `--music-file` | Lokale PCM-WAV-/MP3-Musikdatei bei `--music file` |
 | `--fade-out-ms` | Studio: Musik-Ausblenddauer (3000 ms) |
 | `--speaker` | Erforderliche WAV-Sprecherreferenz für XTTS (nicht für Google) |
@@ -144,8 +148,8 @@ Der bisherige Plain-Modus bleibt Standard und vertont den Text wie bisher.
 Der Studio-Modus ergänzt die Kapitelansagen und die syntaktisch bzw.
 semantisch bestimmten Pausen, ohne den eigentlichen Dokumenttext zu
 erweitern oder zusammenzufassen. Eine eigene Musikdatei kann Intro und Outro
-mit Ducking und Fades unterlegen. Automatische Musikgenerierung ist noch nicht
-implementiert.
+mit Ducking und Fades unterlegen. Alternativ erzeugt `music = "auto"` ein
+Instrumentalmotiv lokal oder über Google Lyria.
 
 ### Bedienung und Regie
 
@@ -265,9 +269,9 @@ paragraph_ms = 600
   der lokalen Sprachlautstärke abgesenkt (geglättete Pegelhüllkurve). Nach dem
   Sprachende erholt sich der Musikpegel vor dem Ausblenden innerhalb der
   konfigurierten Ausblenddauer. Das fertige Kapitel wird auf maximal -3 dBFS
-  normalisiert. Kein zusätzlicher Download, Generierungsdienst oder API-Aufruf.
+  normalisiert. Bei `music = "file"` kein zusätzlicher Download, Generierungsdienst oder API-Aufruf.
 - Für Musik, Regie und Export mit sehr langen Dateien wird ausreichend
-  Arbeitsspeicher benötigt. Musikgenerierung (`auto`) folgt erst in Phase 3.
+  Arbeitsspeicher benötigt.
 
 Auch über Python konfigurierbar:
 
@@ -286,6 +290,152 @@ generate_audiobook(
     resume=True,
 )
 ```
+
+### Automatische Musikgenerierung (optional)
+
+```toml
+mode = "studio"
+
+[studio]
+music = "auto"
+music_backend = "local"  # alternativ "google"
+music_device = "auto"    # auto = CPU, alternativ "cuda"
+# music_style = "minimal electronic ambient"
+fade_out_ms = 3000
+```
+
+Das Backend ist unabhängig von der Wahl des TTS-Backends. Ein einziges
+Instrumentalmotiv von rund 30 Sekunden wird für Intro und Outro verwendet.
+Eine lokale, deterministische deutsch-/englischsprachige Stichwortsuche in
+Buchtitel und Kapitelüberschriften wählt einen allgemeinen Musikstil
+(elektronisch, atmosphärisch, Klavier oder Orchester, sonst neutrales Ambient).
+`music_style` bzw. `--music-style` überschreibt die Auswahl. Englische
+Stilbeschreibungen ohne Künstlernamen oder Referenzen auf existierende
+Musikstücke sind empfohlen. Generierung und Seed sind separat vom Rendering;
+ein Seed garantiert keine bitgenaue Reproduzierbarkeit über Modell- bzw.
+Hardwareversionen hinweg.
+
+#### Lokal: Stable Audio 3 Small-Music
+
+Das Modell [Stable Audio 3 Small-Music](https://huggingface.co/stabilityai/stable-audio-3-small-music)
+(433 Mio. Parameter, CPU- oder GPU-Inferenz) wird über den offiziellen
+[Stable-Audio-CLI](https://github.com/Stability-AI/stable-audio-3) als
+separater Prozess aufgerufen. Dadurch bleiben dessen Torch-Abhängigkeiten
+von XTTS isoliert. Float32-WAV des Generators werden bei Bedarf verlustarm
+in PCM16 umgewandelt; FFmpeg ist für WAV-Ausgabe nicht erforderlich.
+Keine Installation oder Modellinitialisierung beim Import
+von md2audio. CPU ist der konservative Standard, auch bei vorhandener GPU mit
+wenig VRAM; für CUDA eine passende Torch-Installation und
+`--music-device cuda` wählen. Laufzeit, RAM/VRAM und Qualität hängen von
+der Hardware ab; sie wurden hier nicht auf der Zielhardware vermessen.
+
+1. Modellbedingungen auf Hugging Face akzeptieren.
+2. Den offiziellen CLI separat installieren, z. B. mit uv (CPU; die
+   Revision fixiert die hier berücksichtigte CLI-Schnittstelle):
+
+```bash
+uv tool install --python 3.12 --torch-backend cpu "git+https://github.com/Stability-AI/stable-audio-3.git@4007b6f2987bcb760626c2b4ae3e3541753984e9"
+uv tool update-shell
+uvx --from huggingface-hub hf auth login
+stable-audio --help
+```
+
+Terminal ggf. neu öffnen, damit `stable-audio` im PATH liegt. Für eine
+NVIDIA-GPU kann stattdessen der zur Hardware und zum offiziellen Modell
+passende CUDA-Torch-Backend installiert werden (siehe Upstream-Dokumentation).
+Beim ersten echten Musiklauf können mehrere Modellkomponenten von Hugging
+Face heruntergeladen werden. Die Inferenz erfolgt lokal, ohne Cloud-API
+oder Upload des Prompts. Nach vollständigem Download kann die Inferenz
+mit `HF_HUB_OFFLINE=1` offline betrieben werden.
+
+```bash
+uv run --locked --extra tts md2audio examples/bericht.md --speaker speaker.wav --mode studio --music auto --dry-run --resume -o audio_studio
+uv run --locked --extra tts md2audio examples/bericht.md --speaker speaker.wav --mode studio --music auto --resume -o audio_studio
+```
+
+Keine API-Gebühren. Die Modellgewichte unterliegen der
+[Stability AI Community License](https://stability.ai/license) und das
+Text-Conditioning den [Gemma-Nutzungsbedingungen](https://ai.google.dev/gemma/terms).
+Kommerzielle Nutzung ist nur unter den jeweiligen Bedingungen zulässig
+(u. a. jährliche Umsatzgrenze von 1 Mio. USD und Registrierung für
+kommerzielle Nutzung); die Lizenz des Projekts selbst bleibt MIT.
+
+#### Google: Lyria 2
+
+Google Lyria 2 (`lyria-002`) wird über die
+[Vertex AI REST API](https://docs.cloud.google.com/gemini/platform/models/music/generate-music)
+mit denselben ADC wie Google TTS angesprochen. Ein Projekt mit aktiver
+Abrechnung, aktivierter Vertex AI API und geeigneten IAM-Berechtigungen
+(z. B. Vertex AI User) ist erforderlich. Das bestehende TTS-Projekt
+kann weiterverwendet werden:
+
+```bash
+uv sync --locked --extra google
+gcloud services enable aiplatform.googleapis.com --project=PROJECT_ID
+# Nur wenn ADC noch nicht eingerichtet:
+gcloud auth application-default login
+gcloud auth application-default set-quota-project PROJECT_ID
+```
+
+```toml
+[studio]
+music = "auto"
+music_backend = "google"
+# music_style = "minimal electronic ambient"
+
+[studio.google]
+project = "mein-google-cloud-projekt"
+```
+
+Alternativ `GOOGLE_CLOUD_PROJECT` setzen oder `--music-google-project PROJECT_ID`
+verwenden (CLI > TOML > Umgebungsvariable). Die
+[Google-Studio-Beispielkonfiguration](examples/config.studio.google.toml)
+startet absichtlich als Dry-run; vor Nutzung die Projekt-ID ersetzen.
+
+```bash
+uv run --locked md2audio examples/bericht.md --backend google --mode studio --music auto --music-backend google --music-google-project PROJECT_ID --dry-run --resume -o audio_studio_google
+uv run --locked --extra google md2audio examples/bericht.md --backend google --mode studio --music auto --music-backend google --music-google-project PROJECT_ID --resume -o audio_studio_google
+```
+
+- Der [Lyria-2-Tarif](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/lyria-music-generation)
+  beträgt 0,06 USD pro Clip (Stand 27.12.2026), unabhängig vom TTS-Tarif.
+  Ein Cache-Hit verursacht keine Musik-API-Kosten. Preise verstehen sich
+  als Schätzungen ohne Steuern.
+- Nur der abgeleitete englische Musik-Prompt (bzw. der manuell angegebene
+  Musikstil), Negativ-Prompt und Seed werden übertragen. Buchtitel und
+  Kapitelüberschriften werden nicht im Klartext übermittelt; ein manuell
+  angegebener Stil sollte keine vertraulichen Daten enthalten.
+  Die Musik-API verwendet den globalen Endpunkt; keine garantierte
+  EU-Datenresidenz. Der bestehende TTS-Endpunkt ist davon unabhängig.
+- [Google Cloud-Nutzungsbedingungen](https://cloud.google.com/terms)
+  und Bedingungen für generative KI beachten. Überprüfe die Ergebnisse
+  vor Veröffentlichung; kein Backend garantiert, dass ein Motiv frei von
+  Rechten Dritter ist.
+
+#### Musikcache und Fehlerverhalten
+
+Automatisch erzeugte Motive (PCM-WAV und SHA-256-Prüfsumme) liegen in
+`.md2audio-music-cache/` im Ausgabeordner. Der versionierte Schlüssel
+berücksichtigt normalisierten Buchtitel und Überschriften (als Hash), den
+effektiven Prompt, Backend, Modell, Seed und Generierungsparameter.
+Der Musikcache wird auch bei `--no-resume` oder Python-Aufrufen mit
+`resume=None` gelesen und geschrieben. Änderungen an Fades, Pausen,
+TTS-Stimme oder Audioformat erfordern keine neue Musik. Cache-Einträge
+werden geprüft; fehlende oder beschädigte Motive werden neu generiert.
+Nur der erste und letzte Track erhalten Musik; bei `--resume` wird
+unveränderte Sprache aus dem Sprachcache weiterverwendet.
+
+Der Dry-run zeigt Cache-Status, Anzahl ausstehender Musikgenerierungen
+(0 oder 1) und geschätzte Musikkosten getrennt von TTS an, ohne Modell,
+ADC oder API zu verwenden und ohne Dateien zu schreiben. Bei einem
+Cache-Miss ist der spätere Musik-Hash noch unbekannt; Randtracks werden
+bei der TTS-Schätzung konservativ geplant.
+Fehlende Backends, ungültiges Audio und API-Fehler führen zum Abbruch mit
+einem verständlichen Hinweis. Kein automatischer Cloud-Fallback, keine
+automatischen kostenpflichtigen Wiederholungsversuche.
+Nach der Bereitstellung des Motivs (auch bei Cache-Hit) erscheint ein
+backendbezogener Lizenzhinweis in der Konsole. Musikcache bei Bedarf
+manuell löschen, wenn kein Lauf aktiv ist.
 
 ### Sprachcache und Wiederaufnahme
 
@@ -306,9 +456,10 @@ Nur der erste und letzte Track werden durch Musikänderungen invalidiert.
   erneut synthetisiert. Nach einem Abbruch können auch bereits erzeugte
   Chunks eines unvollständigen Sprachelements weiterverwendet werden.
 - `--no-resume` (Standard): bewusst frische Synthese und Aktualisierung des
-  Caches, ohne vorhandene Cache-Einträge zu verwenden. Für die Python-API bleibt `resume=None` zustandslos (kein Cache,
-  kein Manifest). Plain-Manifeste und Studio-Manifeste ohne Musik aus Phase 1
-  bleiben gültig. Bisherige Sprachcache-Einträge auf Sprachelement-Ebene
+  Sprachcaches, ohne vorhandene Sprachcache-Einträge zu verwenden. Für die
+  Python-API deaktiviert `resume=None` den Sprachcache und das Manifest
+  (der separate Musikcache bei `music = "auto"` bleibt aktiv). Plain-Manifeste
+  und Studio-Manifeste ohne Musik aus Phase 1 bleiben gültig. Bisherige Sprachcache-Einträge auf Sprachelement-Ebene
   werden bei Resume als Fallback wiederverwendet, sofern das vollständige
   normalisierte Element unverändert ist und nicht alle aktuellen Chunks
   verifiziert vorliegen. Bei älteren Manifesten fehlt möglicherweise der
@@ -316,7 +467,7 @@ Nur der erste und letzte Track werden durch Musikänderungen invalidiert.
 - `--dry-run --resume` zählt nur tatsächlich fehlende normalisierte
   TTS-Chunks, auch bei Änderungen an Pausen, Musik und Format. Der Dry-run
   schreibt weder Cache noch Manifest oder Ausgabedateien, lädt kein
-  Sprachmodell und ruft keine Cloud-API auf.
+  Sprach- oder Musikmodell und ruft keine Cloud-API auf.
 - Der Cache enthält lokale Sprachaufnahmen, benötigt zusätzlichen Platz
   und wird nicht automatisch bereinigt. Das Verzeichnis darf bei Bedarf
   manuell entfernt werden (nur wenn kein Lauf aktiv ist); vorhandene
@@ -338,11 +489,15 @@ uv run --locked --extra tts md2audio examples/hoervergleich.md --speaker speaker
 Der [Fachtext](examples/hoervergleich.md) enthält mehrere Kapitel, Absätze,
 eine Unterüberschrift und eine Liste. Die Tracks beider Modi abspielen
 und insbesondere Verständlichkeit, Kapitelnennung, natürliche Pausen,
-Übergänge sowie Texttreue vergleichen; bei eigener Musik zusätzlich die
+Übergänge sowie Texttreue vergleichen; bei eigener oder generierter Musik zusätzlich die
 Musikbalance und Fades prüfen. Alternativ ist das Google-Backend
 mit identischer Stimme möglich; vor einem kostenpflichtigen Lauf
 `--dry-run` verwenden. Die automatisierten Tests prüfen Regie und
-Audiodauern mit Testsignalen, nicht die tatsächliche Hörqualität.
+Audiodauern mit Testsignalen, nicht die tatsächliche Hörqualität. Für Phase 3
+gerne jeweils einen Durchlauf mit `--music auto --music-backend local` und
+`--music auto --music-backend google` (mit Projekt-ID) in separaten Ordnern
+vergleichen; mit Dry-run und anschließend Resume auch den Cache prüfen.
+Eine reale Hörprobe oder ein lokaler Modellbenchmark wurde nicht durchgeführt.
 
 ## Google Cloud Text-to-Speech (optional)
 

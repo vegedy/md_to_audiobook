@@ -21,6 +21,8 @@ def test_import_without_loading_tts(tmp_path):
         assert "torch" not in sys.modules
         assert "TTS" not in sys.modules
         assert "google.cloud.texttospeech" not in sys.modules
+        assert "google.auth" not in sys.modules
+        assert "stable_audio_3" not in sys.modules
         """
     )
 

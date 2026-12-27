@@ -1,8 +1,11 @@
 """Read PCM WAV data without temporary files or a decoder subprocess."""
 
 import io
+import math
 import struct
+import sys
 import wave
+from array import array
 
 from pydub import AudioSegment
 
@@ -64,3 +67,77 @@ def read_pcm_wav(data: bytes) -> AudioSegment:
             frame_rate=wav.getframerate(),
             channels=channels,
         )
+
+
+def normalize_generated_wav(data: bytes) -> bytes:
+    """Convert generated IEEE float32 WAV to PCM16; preserve valid integer PCM.
+
+    Stable Audio's CLI saves float32 tensors through torchaudio. Depending on
+    the installed audio backend, the WAV can use float rather than integer PCM.
+    This adapter keeps the cache/renderer PCM-only without requiring FFmpeg.
+    """
+    try:
+        read_pcm_wav(data)
+        return data
+    except (ValueError, EOFError, wave.Error):
+        pass
+
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("Ungültiges generiertes WAV.")
+    end = 8 + struct.unpack_from("<I", data, 4)[0]
+    if end > len(data):
+        raise ValueError("Unvollständiges generiertes WAV.")
+    fmt = frames = None
+    offset = 12
+    while offset + 8 <= end:
+        kind, size = struct.unpack_from("<4sI", data, offset)
+        start = offset + 8
+        if start + size > end:
+            raise ValueError("Unvollständiges generiertes WAV.")
+        if kind == b"fmt ":
+            fmt = data[start : start + size]
+        elif kind == b"data":
+            frames = data[start : start + size]
+        offset = start + size + size % 2
+
+    if fmt is None or len(fmt) < 16 or frames is None:
+        raise ValueError("Ungültiges generiertes WAV.")
+    tag, channels, rate, byte_rate, alignment, bits = struct.unpack_from("<HHIIHH", fmt)
+    # WAVE_FORMAT_EXTENSIBLE with KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.
+    if tag == 0xFFFE and len(fmt) >= 40:
+        extension_size, valid_bits = struct.unpack_from("<HH", fmt, 16)
+        if (
+            extension_size >= 22
+            and 18 + extension_size <= len(fmt)
+            and valid_bits == 32
+            and fmt[24:40] == b"\x03" + _PCM_GUID[1:]
+        ):
+            tag = 3
+    if (
+        tag != 3
+        or bits != 32
+        or channels not in (1, 2)
+        or rate <= 0
+        or alignment != channels * 4
+        or byte_rate != rate * alignment
+        or len(frames) % alignment
+    ):
+        raise ValueError("Nur Integer-PCM oder IEEE-Float32-WAV werden unterstützt.")
+    samples = array("f")
+    samples.frombytes(frames)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not all(map(math.isfinite, samples)):
+        raise ValueError("Generiertes WAV enthält ungültige Samples.")
+    converted = array(
+        "h", (round(max(-1.0, min(1.0, sample)) * 32767) for sample in samples)
+    )
+    if sys.byteorder != "little":
+        converted.byteswap()
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav:
+        wav.setnchannels(channels)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(converted.tobytes())
+    return output.getvalue()

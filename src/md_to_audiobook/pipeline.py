@@ -24,10 +24,17 @@ from md_to_audiobook.manifest import MANIFEST_NAME, Manifest, file_digest, finge
 from md_to_audiobook.markdown import parse_structured_markdown
 from md_to_audiobook.music import (
     DEFAULT_STUDIO_MUSIC,
+    GOOGLE_MUSIC_PRICE_USD,
     MUSIC_RENDER_VERSION,
+    MusicBackend,
     StudioMusic,
     load_music,
+    music_license,
+    music_request,
 )
+from md_to_audiobook.music_cache import MusicCache
+from md_to_audiobook.music_google import LyriaBackend
+from md_to_audiobook.music_local import StableAudioBackend
 from md_to_audiobook.rendering import render_track
 from md_to_audiobook.speech_cache import SPEECH_CACHE_NAME, SpeechCache
 from md_to_audiobook.synthesis import (
@@ -111,9 +118,10 @@ def generate_audiobook(
 ) -> list[Path]:
     """Return exported paths in order.
 
-    resume=None preserves the stateless Python API; False records a fresh
+    resume=None disables speech caching and the manifest; False records a fresh
     manifest, and True reuses verified chapters from an existing manifest.
-    dry_run reports pending synthesis only, returning planned paths without writing files.
+    Auto music is cached independently of resume.
+    dry_run reports pending synthesis and music, returning planned paths without writing files.
     """
     if mode not in ("plain", "studio"):
         raise ValueError(f"Unbekannter Modus: {mode}")
@@ -203,17 +211,38 @@ def generate_audiobook(
         if mode == "studio"
         else ()
     )
+    use_manifest = resume is not None and (not dry_run or resume)
+    speaker_hash = file_digest(speaker_wav) if use_manifest and speaker_wav else None
+    auto_music = mode == "studio" and studio_music.mode == "auto"
+    if auto_music:
+        # Validate input/output collisions before any potentially billable call.
+        if out_dir.exists() and not out_dir.is_dir():
+            raise ValueError(f"Ausgabeziel ist kein Verzeichnis: {out_dir}")
+        music_cache = MusicCache(out_dir, input_paths)
+        request = music_request(book, album, studio_music)
+        music = music_cache.read(request)
+        print(f"Musikbackend: {request.model}")
+        print(f"Musikcache: {'Hit' if music is not None else 'Miss'}")
+        print(f"Musikgenerierungen: {int(music is None)}")
+        price = (
+            GOOGLE_MUSIC_PRICE_USD
+            if request.backend == "google" and music is None
+            else 0
+        )
+        print(f"Geschätzte Musikkosten: {price:.2f} USD (ohne Steuern)")
+        if not dry_run and music is None:
+            music_backend: MusicBackend = (
+                LyriaBackend() if request.backend == "google" else StableAudioBackend()
+            )
+            music = music_cache.generate(request, music_backend)
+        if music is not None and not dry_run:
+            print(f"Lizenzhinweis: {music_license(request.backend)}")
     if not dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
     pause = AudioSegment.silent(duration=INTRO_OUTRO_PAUSE)
     paths = []
-    manifest = (
-        Manifest(out_dir, resume=resume)
-        if resume is not None and (not dry_run or resume)
-        else None
-    )
+    manifest = Manifest(out_dir, resume=resume) if use_manifest else None
     characters = requests = 0
-    speaker_hash = file_digest(speaker_wav) if manifest and speaker_wav else None
     cache = (
         SpeechCache(
             out_dir,
@@ -260,7 +289,12 @@ def generate_audiobook(
                 "outro": music_outro,
             }
         key = fingerprint(key_data)
-        if manifest and resume and manifest.matches(path, key):
+        # A dry-run cache miss has no known music digest. Do not mistake a
+        # previous music-free boundary track for the requested auto rendering.
+        unknown_music = (
+            auto_music and music is None and track in (1, len(book.chapters))
+        )
+        if manifest and resume and not unknown_music and manifest.matches(path, key):
             paths.append(path)
             continue
 

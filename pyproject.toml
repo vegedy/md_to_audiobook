@@ -30,7 +30,7 @@ tts = [
     "transformers<5",
 ]
 
-google = ["google-cloud-texttospeech>=2.38,<3"]
+google = ["google-cloud-texttospeech>=2.38,<3", "google-auth[requests]>=2,<3"]
 
 [dependency-groups]
 dev = [
