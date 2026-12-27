@@ -15,3 +15,16 @@ Störvariable – den Zusammenhang zwischen Merkmalen und Zielvariable verzerren
 Insbesondere bei medizinischen Datensätzen müssen Sensitivität, Spezifität
 und Kalibrierung getrennt bewertet werden. Ein gut kalibriertes Modell
 liefert Wahrscheinlichkeiten, die mit empirischen Häufigkeiten übereinstimmen.
+
+## Modellvalidierung
+
+Die Güte eines Modells hängt nicht allein von seinem Abschneiden auf
+einem einzelnen Testdatensatz ab.
+
+### Prüfstrategie
+
+- Trainings- und Testdaten strikt trennen.
+- Unsicherheit der geschätzten Gütemaße quantifizieren.
+- Ergebnisse auf einem unabhängigen Datensatz überprüfen.
+
+Die Prüfstrategie sollte vor der Auswertung definiert werden.

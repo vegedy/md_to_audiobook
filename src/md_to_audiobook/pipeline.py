@@ -3,18 +3,28 @@
 import re
 import subprocess
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
 
 from mutagen.easyid3 import EasyID3
 from pydub import AudioSegment, effects
 
+from md_to_audiobook.direction import (
+    DEFAULT_STUDIO_PAUSES,
+    INTRO_OUTRO_PAUSE,
+    PLAN_VERSION,
+    Mode,
+    StudioPauses,
+    build_studio_plans,
+    outro_text,
+)
 from md_to_audiobook.google import GoogleSynthesizer
 from md_to_audiobook.manifest import MANIFEST_NAME, Manifest, file_digest, fingerprint
-from md_to_audiobook.markdown import parse_markdown
+from md_to_audiobook.markdown import parse_structured_markdown
+from md_to_audiobook.rendering import render_track
 from md_to_audiobook.synthesis import (
     MODEL_NAME,
-    SILENCE_BETWEEN_CHUNKS,
     Device,
     SynthesisBackend,
     Synthesizer,
@@ -23,7 +33,6 @@ from md_to_audiobook.text import MAX_CHARS
 
 AudioFormat = Literal["wav", "mp3"]
 DEFAULT_AUTHOR = "Perplexity AI"
-INTRO_OUTRO_PAUSE = 2000 + SILENCE_BETWEEN_CHUNKS
 
 
 def slugify(title: str) -> str:
@@ -89,6 +98,8 @@ def generate_audiobook(
     voice: str | None = None,
     endpoint: str | None = None,
     dry_run: bool = False,
+    mode: Mode = "plain",
+    studio_pauses: StudioPauses = DEFAULT_STUDIO_PAUSES,
 ) -> list[Path]:
     """Return exported paths in order.
 
@@ -96,6 +107,10 @@ def generate_audiobook(
     manifest, and True reuses verified chapters from an existing manifest.
     dry_run reports pending synthesis only, returning planned paths without writing files.
     """
+    if mode not in ("plain", "studio"):
+        raise ValueError(f"Unbekannter Modus: {mode}")
+    if not isinstance(studio_pauses, StudioPauses):
+        raise TypeError("studio_pauses muss eine StudioPauses-Instanz sein")
     if output_format not in ("wav", "mp3"):
         raise ValueError(f"Unbekanntes Ausgabeformat: {output_format}")
     synthesizer: SynthesisBackend
@@ -132,7 +147,7 @@ def generate_audiobook(
         }
     else:
         raise ValueError("Unbekanntes Backend (xtts oder google).")
-    book = parse_markdown(md_path.read_text(encoding="utf-8"))
+    book = parse_structured_markdown(md_path.read_text(encoding="utf-8"))
     if not book.chapters:
         if dry_run:
             _report_dry_run(0, 0, backend, price_per_million)
@@ -150,9 +165,20 @@ def generate_audiobook(
                 f"Ausgabedatei würde eine Eingabe überschreiben: {destination}"
             )
 
+    album = book.title or md_path.stem
+    studio_plans = (
+        build_studio_plans(
+            book,
+            fallback_title=album,
+            author=author,
+            language=language,
+            pauses=studio_pauses,
+        )
+        if mode == "studio"
+        else ()
+    )
     if not dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
-    album = book.title or md_path.stem
     pause = AudioSegment.silent(duration=INTRO_OUTRO_PAUSE)
     paths = []
     manifest = (
@@ -166,35 +192,37 @@ def generate_audiobook(
         intro = book.title if track == 1 else None
         outro = None
         if track == len(book.chapters) and book.title:
-            if language.split("-")[0] == "de":
-                outro = f"Sie hörten: {book.title}, geschrieben von {author}"
-            elif language.split("-")[0] == "en":
-                outro = f"You listened to: {book.title}, written by {author}"
-            else:
-                outro = f"{book.title}. {author}."
+            outro = outro_text(book.title, author, language)
+
+        plan = studio_plans[track - 1] if studio_plans else None
 
         path = out_dir / f"{track:02d}_{slugify(chapter.title)}.{output_format}"
-        key = fingerprint(
-            {
-                "source": str(md_path.resolve()),
-                "intro": intro,
-                "text": chapter.text,
-                "outro": outro,
-                "title": chapter.title,
-                "album": album,
-                "author": author,
-                "track": track,
-                "format": output_format,
-                "speaker": speaker_hash,
-                **synthesis_settings,
-            }
-        )
+        # Do not add a mode or plan field for plain: preserve legacy fingerprints.
+        key_data = {
+            "source": str(md_path.resolve()),
+            "intro": intro,
+            "text": chapter.text,
+            "outro": outro,
+            "title": chapter.title,
+            "album": album,
+            "author": author,
+            "track": track,
+            "format": output_format,
+            "speaker": speaker_hash,
+            **synthesis_settings,
+        }
+        if plan is not None:
+            key_data.update(mode="studio", plan_version=PLAN_VERSION, plan=asdict(plan))
+        key = fingerprint(key_data)
         if manifest and resume and manifest.matches(path, key):
             paths.append(path)
             continue
 
         if dry_run:
-            for text in (intro, chapter.text, outro):
+            speech_texts = (
+                plan.speech_texts if plan is not None else (intro, chapter.text, outro)
+            )
+            for text in speech_texts:
                 if text:
                     chunks = synthesizer.chunks(text)
                     characters += sum(map(len, chunks))
@@ -202,12 +230,15 @@ def generate_audiobook(
             paths.append(path)
             continue
 
-        audio = AudioSegment.silent(duration=0)
-        if intro:
-            audio += synthesizer.synthesize(intro) + pause
-        audio += synthesizer.synthesize(chapter.text)
-        if outro:
-            audio += pause + synthesizer.synthesize(outro)
+        if plan is not None:
+            audio = render_track(plan, synthesizer)
+        else:
+            audio = AudioSegment.silent(duration=0)
+            if intro:
+                audio += synthesizer.synthesize(intro) + pause
+            audio += synthesizer.synthesize(chapter.text)
+            if outro:
+                audio += pause + synthesizer.synthesize(outro)
 
         audio = effects.normalize(audio, headroom=3.0)
         _export_chapter(

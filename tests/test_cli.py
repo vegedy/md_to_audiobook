@@ -6,6 +6,7 @@ import pytest
 from pydub import AudioSegment
 
 from md_to_audiobook import cli
+from md_to_audiobook.direction import StudioPauses
 
 
 @pytest.fixture
@@ -44,6 +45,8 @@ def test_cli_defaults_and_config_precedence(tmp_path, inputs, monkeypatch):
         "resume": False,
         "backend": "xtts",
         "dry_run": False,
+        "mode": "plain",
+        "studio": StudioPauses(),
     }
     settings = cli.resolve_settings(["--config", str(config)])
     assert settings["output"] == tmp_path / "configured"
@@ -85,6 +88,15 @@ def test_missing_input_fails_before_pipeline(inputs, monkeypatch, capsys):
         'author = ""',
         'format = "flac"',
         "speaker = [1]",
+        'mode = "unknown"',
+        'studio = "studio"',
+        "[studio]\nunknown = 1",
+        "[studio]\npauses = 1",
+        "[studio.pauses]\nparagraph_ms = true",
+        "[studio.pauses]\nparagraph_ms = -1",
+        "[studio.pauses]\nparagraph_ms = 1.5",
+        '[studio.pauses]\nparagraph_ms = "600"',
+        "[studio.pauses]\nunknown = 10",
         "[",
     ],
 )
@@ -148,6 +160,8 @@ def test_cli_passes_settings_to_pipeline(inputs, monkeypatch, tmp_path):
                 "voice": None,
                 "endpoint": None,
                 "dry_run": False,
+                "mode": "plain",
+                "studio_pauses": StudioPauses(),
             },
         )
     ]
@@ -170,6 +184,7 @@ def test_help_without_model(tmp_path):
         "--author",
         "--config",
         "--resume",
+        "--mode",
     ):
         assert option in result.stdout
 
@@ -223,3 +238,53 @@ def test_backend_cli_overrides_toml(tmp_path):
     assert settings["backend"] == "google"
     assert settings["language"] == "de-DE"
     assert settings["voice"] == "de-DE-Chirp3-HD-Orus"
+
+
+def test_studio_config_defaults_and_cli_override(tmp_path, inputs, monkeypatch):
+    source, speaker = inputs
+    config = tmp_path / "studio.toml"
+    config.write_text(
+        'input = "book.md"\nspeaker = "speaker.wav"\nmode = "studio"\n'
+        "[studio.pauses]\nparagraph_ms = 0\nchapter_heading_ms = 1800\n",
+        encoding="utf-8",
+    )
+    args = ["--config", str(config)]
+    settings = cli.resolve_settings(args)
+    assert settings["input"] == source
+    assert settings["speaker"] == speaker
+    assert settings["mode"] == "studio"
+    assert settings["studio"] == StudioPauses(paragraph_ms=0, chapter_heading_ms=1800)
+    assert cli.resolve_settings([*args, "--mode", "plain"])["mode"] == "plain"
+    calls = []
+    monkeypatch.setattr(
+        cli, "generate_audiobook", lambda *a, **k: calls.append(k) or []
+    )
+    assert cli.main(args) == 0
+    assert calls[0]["mode"] == "studio"
+    assert calls[0]["studio_pauses"] == settings["studio"]
+    assert (
+        cli.resolve_settings(
+            [str(source), "--speaker", str(speaker), "--mode", "studio"]
+        )["studio"]
+        == StudioPauses()
+    )
+
+
+def test_invalid_nested_studio_config_even_when_plain_is_selected(tmp_path, inputs):
+    source, speaker = inputs
+    config = tmp_path / "studio.toml"
+    config.write_text(
+        'mode = "studio"\n[studio.pauses]\nlist_item_ms = -5', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="list_item_ms"):
+        cli.resolve_settings(
+            [
+                str(source),
+                "--speaker",
+                str(speaker),
+                "--config",
+                str(config),
+                "--mode",
+                "plain",
+            ]
+        )

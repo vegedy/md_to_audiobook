@@ -304,3 +304,49 @@ def test_missing_adc_is_actionable(cloud):
         google.GoogleSynthesizer().synthesize("Text.")
     assert "private path" not in str(exc.value)
     client.synthesize_speech.assert_not_called()
+
+
+def test_studio_google_dry_run_counts_all_speech_and_resume(tmp_path, cloud, capsys):
+    factory, client, _ = cloud
+    source = tmp_path / "book.md"
+    source.write_text(
+        "# Book\n\nPreamble.\n\n## Basics\n\nDr. Ada.\n\n### Detail\n\n- One\n- Two",
+        encoding="utf-8",
+    )
+    out = tmp_path / "studio"
+    settings = {
+        "backend": "google",
+        "language": "en-US",
+        "mode": "studio",
+        "author": "Ada",
+    }
+    planned = generate_audiobook(source, out, **settings, dry_run=True, resume=True)
+    printed = capsys.readouterr().out
+    factory.assert_not_called()
+    assert not out.exists()
+    assert generate_audiobook(source, out, **settings, resume=False) == planned
+    expected = [
+        "Book",
+        "Introduction",
+        "Preamble.",
+        "Chapter 1: Basics",
+        "Dr. Ada.",
+        "Detail",
+        "One",
+        "Two",
+        "You listened to: Book, written by Ada",
+    ]
+    assert texts(client) == expected
+    assert f"{sum(map(len, expected))} Zeichen in {len(expected)} Chunks" in printed
+    # Two independent tracks; only their exact semantic pauses, no extra 200 ms
+    # between separate synthesize calls.
+    assert len(AudioSegment.from_wav(planned[0])) == pytest.approx(6230, abs=2)
+    assert len(AudioSegment.from_wav(planned[1])) == pytest.approx(6560, abs=2)
+    factory.reset_mock()
+    client.synthesize_speech.reset_mock()
+    before = (out / MANIFEST_NAME).read_bytes()
+    generate_audiobook(source, out, **settings, resume=True, dry_run=True)
+    assert "0 Zeichen" in capsys.readouterr().out
+    assert generate_audiobook(source, out, **settings, resume=True) == planned
+    factory.assert_not_called()
+    assert (out / MANIFEST_NAME).read_bytes() == before

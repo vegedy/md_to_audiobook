@@ -4,10 +4,12 @@ import argparse
 import shutil
 import sys
 import tomllib
+from dataclasses import fields
 from pathlib import Path
 
 from pydub import AudioSegment
 
+from md_to_audiobook.direction import DEFAULT_STUDIO_PAUSES, StudioPauses
 from md_to_audiobook.google import google_settings
 from md_to_audiobook.pipeline import DEFAULT_AUTHOR, generate_audiobook
 from md_to_audiobook.synthesis import LANGUAGES
@@ -21,10 +23,13 @@ DEFAULTS = {
     "resume": False,
     "backend": "xtts",
     "dry_run": False,
+    "mode": "plain",
+    "studio": DEFAULT_STUDIO_PAUSES,
 }
 PATH_KEYS = {"input", "output", "speaker"}
 CHOICES = {
     "format": ("wav", "mp3"),
+    "mode": ("plain", "studio"),
     "backend": ("xtts", "google"),
     "device": ("auto", "cpu", "cuda"),
 }
@@ -44,6 +49,7 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument("-o", "--output", type=Path, help="Ausgabeordner (audio_kapitel)")
     p.add_argument("--format", choices=CHOICES["format"], help="Audioformat (wav)")
+    p.add_argument("--mode", choices=CHOICES["mode"], help="Vertonungsmodus (plain)")
     p.add_argument(
         "--language",
         help=f"XTTS: {', '.join(LANGUAGES)} (Standard: de); Google: Sprachcode (de-DE)",
@@ -73,6 +79,23 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def _read_studio(value: object) -> StudioPauses:
+    if not isinstance(value, dict):
+        raise TypeError("studio muss eine TOML-Tabelle sein")
+    unknown = value.keys() - {"pauses"}
+    if unknown:
+        raise ValueError(f"Unbekannte studio-Schlüssel: {', '.join(sorted(unknown))}")
+    pauses = value.get("pauses", {})
+    if not isinstance(pauses, dict):
+        raise TypeError("studio.pauses muss eine TOML-Tabelle sein")
+    unknown = pauses.keys() - {field.name for field in fields(StudioPauses)}
+    if unknown:
+        raise ValueError(
+            f"Unbekannte studio.pauses-Schlüssel: {', '.join(sorted(unknown))}"
+        )
+    return StudioPauses(**pauses)
+
+
 def read_config(path: Path) -> dict:
     with path.open("rb") as file:
         config = tomllib.load(file)
@@ -81,6 +104,9 @@ def read_config(path: Path) -> dict:
         raise ValueError(f"Unbekannte TOML-Schlüssel: {', '.join(sorted(unknown))}")
     # Validate file syntax/types even when a CLI argument overrides a value.
     for key, value in config.items():
+        if key == "studio":
+            config[key] = _read_studio(value)
+            continue
         if key in {"resume", "dry_run"}:
             if not isinstance(value, bool):
                 raise ValueError(f"{key} muss true oder false sein")
@@ -157,6 +183,8 @@ def main(args: list[str] | None = None) -> int:
             voice=settings.get("voice"),
             endpoint=settings.get("endpoint"),
             dry_run=settings["dry_run"],
+            mode=settings["mode"],
+            studio_pauses=settings["studio"],
         )
     except KeyboardInterrupt:
         print("Abgebrochen. Mit --resume fortsetzen.", file=sys.stderr)
