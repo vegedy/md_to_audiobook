@@ -1,6 +1,7 @@
 """Lazy XTTS loading and shared synthesis of spoken text."""
 
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -36,6 +37,18 @@ class SynthesisBackend(Protocol):
     def chunks(self, text: str) -> list[str]: ...
 
     def synthesize(self, text: str) -> AudioSegment: ...
+
+    def synthesize_chunk(self, chunk: str) -> AudioSegment: ...
+
+
+def combine_chunks(chunks: Iterable[AudioSegment]) -> AudioSegment:
+    """Join synthesized requests with exactly one technical pause between them."""
+    combined = AudioSegment.silent(duration=0)
+    for index, audio in enumerate(chunks):
+        if index:
+            combined += AudioSegment.silent(duration=SILENCE_BETWEEN_CHUNKS)
+        combined += audio
+    return combined
 
 
 class SpeechModel(Protocol):
@@ -90,27 +103,22 @@ class Synthesizer:
 
     def synthesize(self, text: str) -> AudioSegment:
         """Normalize and speak text with a pause between bounded chunks."""
-        combined = AudioSegment.silent(duration=0)
-        chunks = self.chunks(text)
-        if not chunks:
-            return combined
+        return combine_chunks(
+            self.synthesize_chunk(chunk) for chunk in self.chunks(text)
+        )
 
+    def synthesize_chunk(self, chunk: str) -> AudioSegment:
+        """Synthesize one already normalized request, without adding a pause."""
         if self._model is None:
             self._model = load_xtts(self.device)
 
         with tempfile.TemporaryDirectory(prefix="md-to-audiobook-") as directory:
             chunk_path = Path(directory) / "chunk.wav"
-            for index, chunk in enumerate(chunks):
-                self._model.tts_to_file(
-                    text=chunk,
-                    file_path=str(chunk_path),
-                    speaker_wav=str(self.speaker_wav) if self.speaker_wav else None,
-                    language=self.language,
-                )
-                with chunk_path.open("rb") as wav:
-                    audio = AudioSegment.from_wav(wav)
-                chunk_path.unlink()
-                if index:
-                    combined += AudioSegment.silent(duration=SILENCE_BETWEEN_CHUNKS)
-                combined += audio
-        return combined
+            self._model.tts_to_file(
+                text=chunk,
+                file_path=str(chunk_path),
+                speaker_wav=str(self.speaker_wav) if self.speaker_wav else None,
+                language=self.language,
+            )
+            with chunk_path.open("rb") as wav:
+                return AudioSegment.from_wav(wav)

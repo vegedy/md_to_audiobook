@@ -287,24 +287,29 @@ generate_audiobook(
 
 ### Sprachcache und Wiederaufnahme
 
-Der Studio-Modus speichert bei CLI-Läufen zusätzlich Sprachsegmente als
-WAV mit SHA-256-Prüfsummen in `.md2audio-speech-cache/` im Ausgabeordner.
-Der Cache-Schlüssel enthält die tatsächlich normalisierten TTS-Chunks,
+Der Studio-Modus speichert bei CLI-Läufen zusätzlich einzelne normalisierte
+TTS-Chunks als WAV mit SHA-256-Prüfsummen in `.md2audio-speech-cache/` im Ausgabeordner.
+Der Cache-Schlüssel enthält den tatsächlich normalisierten TTS-Chunk,
 Sprecherdatei bzw. Backend-/Stimmparameter und eine Cache-Version, aber
-keine Regiepausen, Musik- oder Exporteinstellungen. Wiederholte identische
-Sprachelemente benötigen innerhalb eines Laufs nur eine Synthese. Fertige Kapitel
+keine Regiepausen, Musik- oder Exporteinstellungen. Identische Chunks
+benötigen innerhalb eines Laufs nur eine Synthese, auch wenn sie in
+unterschiedlichen Sprachelementen vorkommen. Technische Chunk-Pausen werden
+erst beim Zusammensetzen eingefügt. Fertige Kapitel
 werden weiterhin über das Manifest geprüft; der Rendering-Schlüssel
 berücksichtigt zusätzlich Musikinhalt (SHA-256), Fades und Regieplan.
 Nur der erste und letzte Track werden durch Musikänderungen invalidiert.
 
 - `--resume`: Fehlende oder beschädigte Kapitel werden aus geprüften
-  Sprachsegmenten neu gerendert; nur fehlende oder beschädigte Sprachsegmente
-  werden erneut synthetisiert. Nach einem Abbruch können auch bereits
-  erzeugte Sprachelemente eines unvollständigen Kapitels weiterverwendet werden.
+  Sprachchunks neu gerendert; nur fehlende oder beschädigte Chunks werden
+  erneut synthetisiert. Nach einem Abbruch können auch bereits erzeugte
+  Chunks eines unvollständigen Sprachelements weiterverwendet werden.
 - `--no-resume` (Standard): bewusst frische Synthese und Aktualisierung des
   Caches, ohne vorhandene Cache-Einträge zu verwenden. Für die Python-API bleibt `resume=None` zustandslos (kein Cache,
   kein Manifest). Plain-Manifeste und Studio-Manifeste ohne Musik aus Phase 1
-  bleiben gültig. Bei älteren Manifesten fehlen möglicherweise Sprachsegmente.
+  bleiben gültig. Bisherige Sprachcache-Einträge auf Sprachelement-Ebene
+  werden bei Resume wiederverwendet, sofern das vollständige normalisierte
+  Element unverändert ist. Bei älteren Manifesten fehlt möglicherweise der
+  Sprachcache.
 - `--dry-run --resume` zählt nur tatsächlich fehlende normalisierte
   TTS-Chunks, auch bei Änderungen an Pausen, Musik und Format. Der Dry-run
   schreibt weder Cache noch Manifest oder Ausgabedateien, lädt kein

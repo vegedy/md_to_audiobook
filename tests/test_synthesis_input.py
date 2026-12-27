@@ -729,3 +729,40 @@ def test_studio_music_off_and_plain_ignore_music(tmp_path, fake_tts):
         mode="studio",
         studio_music=StudioMusic("off", missing),
     )
+
+
+def test_xtts_resume_reuses_successful_chunks_inside_interrupted_paragraph(
+    tmp_path, fake_tts, capsys
+):
+    model, loads = fake_tts
+    first, second = "a" * 64, "b" * 64
+    source = write_book(tmp_path, f"# Book\n\n{first} {second} {first}")
+    out = tmp_path / "out"
+    kwargs = {"mode": "studio", "language": "en", "author": "Ada", "max_chars": 64}
+    outro = "You listened to: Book, written by Ada"
+    model.fail_on = second
+
+    with pytest.raises(RuntimeError, match="synthesis failed"):
+        generate_audiobook(source, out, **kwargs, resume=False)
+    assert [text for text, _, _ in model.calls] == ["Book", first, second]
+    assert not list(out.glob("*.wav"))
+
+    model.calls.clear()
+    loads.clear()
+    model.fail_on = None
+    before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    generate_audiobook(source, out, **kwargs, resume=True, dry_run=True)
+    assert f"{len(second) + len(outro)} Zeichen in 2 Chunks" in capsys.readouterr().out
+    assert not model.calls and not loads
+    assert before == {
+        p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()
+    }
+
+    (path,) = generate_audiobook(source, out, **kwargs, resume=True)
+    assert [text for text, _, _ in model.calls] == [second, outro]
+    assert loads == ["auto"]
+    assert_clean(model, out)
+
+    # Reusing a chunk must not remove its second occurrence or its chunk pause.
+    (reference,) = generate_audiobook(source, tmp_path / "reference", **kwargs)
+    assert path.read_bytes() == reference.read_bytes()

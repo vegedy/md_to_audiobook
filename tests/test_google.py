@@ -410,3 +410,46 @@ def test_studio_fresh_run_reuses_only_new_speech_segments(tmp_path, cloud, capsy
         factory.assert_not_called()
         generate_audiobook(source, out, **settings)
         assert texts(client) == expected
+
+
+def test_google_resume_reuses_successful_requests_inside_failed_paragraph(
+    tmp_path, cloud, capsys
+):
+    factory, client, response = cloud
+    first, second = "a" * 5000, "b" * 5000
+    source = tmp_path / "book.md"
+    source.write_text(f"# Book\n\n{first} {second} {first}", encoding="utf-8")
+    out = tmp_path / "studio"
+    settings = {
+        "backend": "google",
+        "language": "en-US",
+        "mode": "studio",
+        "author": "Ada",
+    }
+    outro = "You listened to: Book, written by Ada"
+    client.synthesize_speech.side_effect = [
+        response,
+        response,
+        api_errors.InvalidArgument("failed request"),
+    ]
+
+    with pytest.raises(RuntimeError, match="ungültige Anfrage"):
+        generate_audiobook(source, out, **settings, resume=False)
+    assert texts(client) == ["Book", first, second]
+
+    client.synthesize_speech.side_effect = None
+    client.synthesize_speech.reset_mock()
+    factory.reset_mock()
+    before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    generate_audiobook(source, out, **settings, resume=True, dry_run=True)
+    assert f"{len(second) + len(outro)} Zeichen in 2 Chunks" in capsys.readouterr().out
+    factory.assert_not_called()
+    client.synthesize_speech.assert_not_called()
+    assert before == {
+        p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()
+    }
+
+    (path,) = generate_audiobook(source, out, **settings, resume=True)
+    assert texts(client) == [second, outro]
+    (reference,) = generate_audiobook(source, tmp_path / "reference", **settings)
+    assert path.read_bytes() == reference.read_bytes()

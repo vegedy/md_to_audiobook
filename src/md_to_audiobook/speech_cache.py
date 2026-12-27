@@ -1,4 +1,4 @@
-"""Verified, content-addressed WAV cache for studio speech elements."""
+"""Verified, content-addressed WAV cache for individual TTS requests."""
 
 import hashlib
 import tempfile
@@ -9,10 +9,14 @@ from pydub import AudioSegment
 
 from md_to_audiobook.audio_io import read_pcm_wav
 from md_to_audiobook.manifest import fingerprint
-from md_to_audiobook.synthesis import SILENCE_BETWEEN_CHUNKS, SynthesisBackend
+from md_to_audiobook.synthesis import (
+    SILENCE_BETWEEN_CHUNKS,
+    SynthesisBackend,
+    combine_chunks,
+)
 
 SPEECH_CACHE_NAME = ".md2audio-speech-cache"
-SPEECH_CACHE_VERSION = 1
+SPEECH_CACHE_VERSION = 2
 
 
 class SpeechCache:
@@ -36,10 +40,16 @@ class SpeechCache:
     def chunks(self, text: str) -> list[str]:
         return self.synthesizer.chunks(text)
 
-    def _key(self, chunks: list[str]) -> str:
+    def _key(self, chunk: str) -> str:
+        return fingerprint(
+            {"version": SPEECH_CACHE_VERSION, "settings": self.settings, "chunk": chunk}
+        )
+
+    def _legacy_key(self, chunks: list[str]) -> str:
+        # Version 1 cached a complete assembled speech element, including pauses.
         return fingerprint(
             {
-                "version": SPEECH_CACHE_VERSION,
+                "version": 1,
                 "settings": self.settings,
                 "chunks": chunks,
                 "chunk_pause_ms": SILENCE_BETWEEN_CHUNKS,
@@ -61,27 +71,49 @@ class SpeechCache:
         except (OSError, UnicodeError, EOFError, ValueError, wave.Error):
             return None
 
-    def pending_chunks(self, text: str) -> list[str]:
-        """Simulate cache reuse within a run without writing anything."""
-        chunks = self.chunks(text)
-        if not chunks:
-            return chunks
-        key = self._key(chunks)
-        if key in self.planned:
-            return []
-        self.planned.add(key)
-        return [] if self.resume and self._read(key) is not None else chunks
-
-    def synthesize(self, text: str) -> AudioSegment:
-        chunks = self.chunks(text)
-        if not chunks:
-            return AudioSegment.silent(duration=0)
-        key = self._key(chunks)
+    def _cached_chunk(self, key: str, chunk: str) -> AudioSegment | None:
         if self.resume or key in self.generated:
             cached = self._read(key)
             if cached is not None:
                 return cached
-        audio = self.synthesizer.synthesize(text)
+        # A legacy singleton has no inter-chunk pause and is safe to reuse.
+        return self._read(self._legacy_key([chunk])) if self.resume else None
+
+    def _legacy_element(self, chunks: list[str]) -> AudioSegment | None:
+        # A multi-chunk legacy element has no recorded chunk boundaries.
+        # Reuse it as a whole; never try to split it at apparent silence.
+        if self.resume and len(chunks) > 1:
+            return self._read(self._legacy_key(chunks))
+        return None
+
+    def pending_chunks(self, text: str) -> list[str]:
+        """Simulate per-request cache reuse without writing or synthesizing."""
+        chunks = self.chunks(text)
+        if self._legacy_element(chunks) is not None:
+            return []
+        pending = []
+        for chunk in chunks:
+            key = self._key(chunk)
+            if key in self.planned:
+                continue
+            self.planned.add(key)
+            if self._cached_chunk(key, chunk) is None:
+                pending.append(chunk)
+        return pending
+
+    def synthesize(self, text: str) -> AudioSegment:
+        chunks = self.chunks(text)
+        legacy = self._legacy_element(chunks)
+        if legacy is not None:
+            return legacy
+        return combine_chunks(self.synthesize_chunk(chunk) for chunk in chunks)
+
+    def synthesize_chunk(self, chunk: str) -> AudioSegment:
+        key = self._key(chunk)
+        cached = self._cached_chunk(key, chunk)
+        if cached is not None:
+            return cached
+        audio = self.synthesizer.synthesize_chunk(chunk)
         if not len(audio):
             raise ValueError("Sprachsynthese lieferte eine leere Audiodatei.")
         self._write(key, audio)
