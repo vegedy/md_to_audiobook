@@ -248,8 +248,8 @@ paragraph_ms = 600
 - `music = "off"` ist Standard und deaktiviert Musik vollständig. Mit
   `--music off` lässt sie sich auch bei konfiguriertem Dateipfad abschalten.
   Gültige Studio-Einstellungen werden im Plain-Modus ignoriert.
-- PCM-WAV (Mono/Stereo, 8/16/24/32 Bit) und MP3 (mit FFmpeg im PATH) werden
-  unterstützt. Verwende eine hörbare Datei von mindestens 20 ms, für ein
+- PCM-WAV (Mono/Stereo, 8/16/24/32 Bit, auch mit extensible-Header) und
+  MP3 (mit FFmpeg im PATH) werden unterstützt. Verwende eine hörbare Datei von mindestens 20 ms, für ein
   musikalisches Motiv sinnvollerweise mehrere Sekunden. Die Datei wird vor
   TTS-Aufrufen vollständig eingelesen und decodiert, auch im Dry-run.
   Verwende ausschließlich Musik, für deren Nutzung du berechtigt bist.
