@@ -42,6 +42,8 @@ def test_cli_defaults_and_config_precedence(tmp_path, inputs, monkeypatch):
         "device": "cpu",
         "author": "CLI",
         "resume": False,
+        "backend": "xtts",
+        "dry_run": False,
     }
     settings = cli.resolve_settings(["--config", str(config)])
     assert settings["output"] == tmp_path / "configured"
@@ -142,6 +144,10 @@ def test_cli_passes_settings_to_pipeline(inputs, monkeypatch, tmp_path):
                 "author": cli.DEFAULT_AUTHOR,
                 "device": "auto",
                 "resume": True,
+                "backend": "xtts",
+                "voice": None,
+                "endpoint": None,
+                "dry_run": False,
             },
         )
     ]
@@ -185,3 +191,35 @@ def test_output_file_fails_before_pipeline(inputs, monkeypatch, capsys):
     )
     assert cli.main([str(source), "--speaker", str(speaker), "-o", str(source)]) == 1
     assert "Ausgabeziel" in capsys.readouterr().err
+
+
+def test_google_dry_run_does_not_import_sdk_or_write(tmp_path, monkeypatch, capsys):
+    import builtins
+
+    source = tmp_path / "source.md"
+    source.write_text("Test.", encoding="utf-8")
+    out = tmp_path / "not-created"
+    original_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == "google" or name.startswith("google."):
+            pytest.fail("Google SDK must not be imported by dry-run")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    assert (
+        cli.main([str(source), "--backend", "google", "--dry-run", "-o", str(out)]) == 0
+    )
+    assert "5 Zeichen" in capsys.readouterr().out
+    assert not out.exists()
+
+
+def test_backend_cli_overrides_toml(tmp_path):
+    source = tmp_path / "source.md"
+    source.write_text("Test.", encoding="utf-8")
+    config = tmp_path / "config.toml"
+    config.write_text('input = "source.md"\nbackend = "xtts"\n', encoding="utf-8")
+    settings = cli.resolve_settings(["--config", str(config), "--backend", "google"])
+    assert settings["backend"] == "google"
+    assert settings["language"] == "de-DE"
+    assert settings["voice"] == "de-DE-Chirp3-HD-Orus"

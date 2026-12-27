@@ -30,6 +30,8 @@ tts = [
     "transformers<5",
 ]
 
+google = ["google-cloud-texttospeech>=2.38,<3"]
+
 [dependency-groups]
 dev = [
     "pytest>=8",

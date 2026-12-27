@@ -74,13 +74,8 @@ def split_long_sentence(sentence: str, max_chars: int = MAX_CHARS) -> list[str]:
     return chunks
 
 
-def text_to_chunks(
-    text: str, max_chars: int = MAX_CHARS, *, language: str = "de"
-) -> list[str]:
-    """Normalize before segmentation and retain every non-whitespace character."""
-    if max_chars < 1:
-        raise ValueError("max_chars must be positive")
-
+def normalized_sentences(text: str, *, language: str = "de") -> list[str]:
+    """Normalize before sentence segmentation."""
     normalized = (
         expand_abbreviations(normalize_text(text))
         if language == "de"
@@ -101,8 +96,17 @@ def text_to_chunks(
     if "".join(sentences) != normalized:
         sentences = [normalized]
 
+    return sentences
+
+
+def text_to_chunks(
+    text: str, max_chars: int = MAX_CHARS, *, language: str = "de"
+) -> list[str]:
+    """Normalize before segmentation and retain every non-whitespace character."""
+    if max_chars < 1:
+        raise ValueError("max_chars must be positive")
     return [
         chunk
-        for sentence in sentences
+        for sentence in normalized_sentences(text, language=language)
         for chunk in split_long_sentence(sentence, max_chars)
     ]

@@ -9,12 +9,14 @@ from typing import Literal
 from mutagen.easyid3 import EasyID3
 from pydub import AudioSegment, effects
 
+from md_to_audiobook.google import GoogleSynthesizer
 from md_to_audiobook.manifest import MANIFEST_NAME, Manifest, file_digest, fingerprint
 from md_to_audiobook.markdown import parse_markdown
 from md_to_audiobook.synthesis import (
     MODEL_NAME,
     SILENCE_BETWEEN_CHUNKS,
     Device,
+    SynthesisBackend,
     Synthesizer,
 )
 from md_to_audiobook.text import MAX_CHARS
@@ -83,19 +85,57 @@ def generate_audiobook(
     language: str = "de",
     resume: bool | None = None,
     max_chars: int = MAX_CHARS,
+    backend: Literal["xtts", "google"] = "xtts",
+    voice: str | None = None,
+    endpoint: str | None = None,
+    dry_run: bool = False,
 ) -> list[Path]:
     """Return exported paths in order.
 
     resume=None preserves the stateless Python API; False records a fresh
     manifest, and True reuses verified chapters from an existing manifest.
+    dry_run reports pending synthesis only, returning planned paths without writing files.
     """
     if output_format not in ("wav", "mp3"):
         raise ValueError(f"Unbekanntes Ausgabeformat: {output_format}")
-    synthesizer = Synthesizer(
-        speaker_wav=speaker_wav, device=device, language=language, max_chars=max_chars
-    )
+    synthesizer: SynthesisBackend
+    price_per_million = 0
+    if backend == "xtts":
+        if voice is not None or endpoint is not None:
+            raise ValueError("voice und endpoint sind nur für Google TTS verfügbar.")
+        synthesizer = Synthesizer(
+            speaker_wav=speaker_wav,
+            device=device,
+            language=language,
+            max_chars=max_chars,
+        )
+        # Preserve fingerprints of existing local runs (implicit XTTS backend).
+        synthesis_settings = {
+            "language": language,
+            "device": device,
+            "model": MODEL_NAME,
+            "max_chars": max_chars,
+        }
+    elif backend == "google":
+        if speaker_wav is not None or device != "auto" or max_chars != MAX_CHARS:
+            raise ValueError("speaker_wav, device und max_chars sind XTTS-Optionen.")
+        google = GoogleSynthesizer(language=language, voice=voice, endpoint=endpoint)
+        synthesizer = google
+        language = google.language
+        price_per_million = google.price_per_million
+        synthesis_settings = {
+            "backend": "google",
+            "language": language,
+            "voice": google.voice,
+            "endpoint": google.endpoint,
+            "chunking_version": 1,
+        }
+    else:
+        raise ValueError("Unbekanntes Backend (xtts oder google).")
     book = parse_markdown(md_path.read_text(encoding="utf-8"))
     if not book.chapters:
+        if dry_run:
+            _report_dry_run(0, 0, backend, price_per_million)
         return []
 
     inputs = {md_path.resolve()}
@@ -110,19 +150,25 @@ def generate_audiobook(
                 f"Ausgabedatei würde eine Eingabe überschreiben: {destination}"
             )
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        out_dir.mkdir(parents=True, exist_ok=True)
     album = book.title or md_path.stem
     pause = AudioSegment.silent(duration=INTRO_OUTRO_PAUSE)
     paths = []
-    manifest = Manifest(out_dir, resume=resume) if resume is not None else None
+    manifest = (
+        Manifest(out_dir, resume=resume)
+        if resume is not None and (not dry_run or resume)
+        else None
+    )
+    characters = requests = 0
     speaker_hash = file_digest(speaker_wav) if manifest and speaker_wav else None
     for track, chapter in enumerate(book.chapters, start=1):
         intro = book.title if track == 1 else None
         outro = None
         if track == len(book.chapters) and book.title:
-            if language == "de":
+            if language.split("-")[0] == "de":
                 outro = f"Sie hörten: {book.title}, geschrieben von {author}"
-            elif language == "en":
+            elif language.split("-")[0] == "en":
                 outro = f"You listened to: {book.title}, written by {author}"
             else:
                 outro = f"{book.title}. {author}."
@@ -140,13 +186,19 @@ def generate_audiobook(
                 "track": track,
                 "format": output_format,
                 "speaker": speaker_hash,
-                "language": language,
-                "device": device,
-                "model": MODEL_NAME,
-                "max_chars": max_chars,
+                **synthesis_settings,
             }
         )
         if manifest and resume and manifest.matches(path, key):
+            paths.append(path)
+            continue
+
+        if dry_run:
+            for text in (intro, chapter.text, outro):
+                if text:
+                    chunks = synthesizer.chunks(text)
+                    characters += sum(map(len, chunks))
+                    requests += len(chunks)
             paths.append(path)
             continue
 
@@ -171,4 +223,22 @@ def generate_audiobook(
             manifest.record(path, key)
         paths.append(path)
 
+    if dry_run:
+        _report_dry_run(characters, requests, backend, price_per_million)
     return paths
+
+
+def _report_dry_run(characters: int, requests: int, backend: str, price: int) -> None:
+    print(
+        f"Dry-run ({backend}): {characters} Zeichen in {requests} Chunks zur Synthese."
+    )
+    if backend == "google":
+        print(
+            f"Geschätzte Synthesekosten: {characters * price / 1_000_000:.6f} USD "
+            f"(Tarif: {price} USD pro 1 Mio. Zeichen; ohne Freikontingente)."
+        )
+        print(
+            "Freikontingente, Steuern, Wiederholungen und tatsächlicher Verbrauch können die Abrechnung beeinflussen."
+        )
+    else:
+        print("Lokale Synthese: keine API-Synthesekosten.")

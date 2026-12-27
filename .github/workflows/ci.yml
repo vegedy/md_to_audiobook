@@ -21,7 +21,7 @@ jobs:
         with:
           version: "0.13.15"
           python-version: ${{ matrix.python-version }}
-      - run: uv sync --locked
-      - run: uv run --locked ruff check
-      - run: uv run --locked ruff format --check
-      - run: uv run --locked pytest
+      - run: uv sync --locked --extra google
+      - run: uv run --locked --extra google ruff check
+      - run: uv run --locked --extra google ruff format --check
+      - run: uv run --locked --extra google pytest
