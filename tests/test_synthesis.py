@@ -81,3 +81,15 @@ def test_empty_text_does_not_load_model(fake_modules):
 def test_invalid_synthesis_settings(kwargs, message):
     with pytest.raises(ValueError, match=message):
         Synthesizer(**kwargs)
+
+
+def test_xtts_preflight_checks_cuda_without_loading_model(fake_modules, monkeypatch):
+    from md_to_audiobook import synthesis
+
+    _, models = fake_modules
+    monkeypatch.setattr(synthesis, "validate_speaker", lambda _: None)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        Synthesizer(device="cuda").preflight()
+    assert not models
+    Synthesizer(device="cpu").preflight()
+    assert not models

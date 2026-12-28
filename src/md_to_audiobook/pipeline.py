@@ -277,45 +277,25 @@ def generate_audiobook(
         else None
     )
     music_cache = MusicCache(out_dir, input_paths) if auto_music else None
-    if (
-        auto_music
-        and not dry_run
-        and output_format == "mp3"
-        and shutil.which("ffmpeg") is None
-    ):
-        raise ValueError("FFmpeg wird für MP3 benötigt (im PATH).")
-    # Hold the same lock through rendering/manifest publication for concurrent
-    # auto runs. Dry-runs must not create even a lock file.
+    # Auto runs hold the lock through planning, generation and publication.
     with (
         music_cache.locked()
         if music_cache is not None and not dry_run
         else nullcontext()
     ):
-        manifest = None
         if music_cache is not None:
             _validate_output_paths(
                 out_dir, paths, input_paths, resume=resume, mode=mode
             )
-            if speech_cache is not None:
-                speech_cache.validate_targets(
-                    text for plan in studio_plans for text in plan.speech_texts
-                )
-            if not dry_run:
-                # Probe actual parent-directory writability before purchasing audio.
-                with tempfile.TemporaryDirectory(
-                    prefix=".md-to-audiobook-", dir=out_dir
-                ):
-                    pass
-            if use_manifest and resume:
-                manifest = Manifest(out_dir, resume=True)
-            music = prepare_music(
-                music_cache, book, album, studio_music, dry_run=dry_run
-            )
-        if not dry_run:
-            out_dir.mkdir(parents=True, exist_ok=True)
-        if manifest is None and use_manifest:
-            manifest = Manifest(out_dir, resume=resume)
-        _render_chapters(
+        manifest = Manifest(out_dir, resume=True) if use_manifest and resume else None
+        preparation = (
+            prepare_music(music_cache, book, album, studio_music, dry_run=dry_run)
+            if music_cache is not None
+            else None
+        )
+        if preparation is not None:
+            music = preparation.asset
+        jobs = _plan_chapters(
             book,
             paths,
             md_path=md_path,
@@ -328,15 +308,94 @@ def generate_audiobook(
             studio_music=studio_music,
             music=music,
             auto_music=auto_music,
-            dry_run=dry_run,
-            resume=resume,
+            manifest=manifest,
+        )
+        if dry_run or auto_music:
+            chunks = _pending_chunks(jobs, synthesis.synthesizer, speech_cache)
+            if auto_music:
+                _preflight(
+                    out_dir,
+                    jobs,
+                    chunks,
+                    output_format=output_format,
+                    synthesizer=synthesis.synthesizer,
+                    cache=speech_cache,
+                    dry_run=dry_run,
+                )
+            if dry_run:
+                _report_dry_run(
+                    sum(map(len, chunks)),
+                    len(chunks),
+                    synthesis.backend,
+                    synthesis.price_per_million,
+                )
+                return paths
+        if preparation is not None:
+            music = preparation.generate(music_cache)
+            # On a miss, the generated digest can match an existing chapter.
+            # Only recheck the conservatively planned boundary jobs.
+            if preparation.asset is None and manifest is not None:
+                jobs = [
+                    job
+                    for job in jobs
+                    if not (
+                        job.boundary
+                        and manifest.matches(job.path, job.key(music, studio_music))
+                    )
+                ]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if manifest is None and use_manifest:
+            manifest = Manifest(out_dir, resume=False)
+        _render_chapters(
+            jobs,
+            synthesis=synthesis,
+            studio_music=studio_music,
+            music=music,
             manifest=manifest,
             cache=speech_cache,
         )
     return paths
 
 
-def _render_chapters(
+@dataclass(frozen=True)
+class _ChapterJob:
+    path: Path
+    plan: TrackPlan | None
+    key_data: dict
+    first: bool
+    last: bool
+
+    @property
+    def boundary(self) -> bool:
+        return self.first or self.last
+
+    @property
+    def speech_texts(self) -> tuple[str, ...]:
+        if self.plan is not None:
+            return self.plan.speech_texts
+        return tuple(
+            self.key_data[name]
+            for name in ("intro", "text", "outro")
+            if self.key_data[name]
+        )
+
+    def key(self, music: MusicAsset | None, settings: StudioMusic) -> str:
+        data = self.key_data
+        if music is not None and self.boundary:
+            data = {
+                **data,
+                "music": {
+                    "version": MUSIC_RENDER_VERSION,
+                    "sha256": music.digest,
+                    "fade_out_ms": settings.fade_out_ms,
+                    "intro": self.first,
+                    "outro": self.last,
+                },
+            }
+        return fingerprint(data)
+
+
+def _plan_chapters(
     book: StructuredBook,
     paths: list[Path],
     *,
@@ -350,26 +409,22 @@ def _render_chapters(
     studio_music: StudioMusic,
     music: MusicAsset | None,
     auto_music: bool,
-    dry_run: bool,
-    resume: bool | None,
     manifest: Manifest | None,
-    cache: SpeechCache | None,
-) -> None:
-    """Plan/resume or synthesize and export the chapter sequence."""
-    pause = AudioSegment.silent(duration=INTRO_OUTRO_PAUSE)
-    characters = requests = 0
-    synthesizer = synthesis.synthesizer
+) -> list[_ChapterJob]:
+    jobs = []
     for track, (chapter, path) in enumerate(
         zip(book.chapters, paths, strict=True), start=1
     ):
-        intro = book.title if track == 1 else None
-        outro = None
-        if track == len(book.chapters) and book.title:
-            outro = outro_text(book.title, author, synthesis.language)
-
+        first = track == 1
+        last = track == len(book.chapters)
+        intro = book.title if first else None
+        outro = (
+            outro_text(book.title, author, synthesis.language)
+            if last and book.title
+            else None
+        )
         plan = studio_plans[track - 1] if studio_plans else None
-
-        # Do not add a mode or plan field for plain: preserve legacy fingerprints.
+        # Preserve plain and music-free studio fingerprints.
         key_data = {
             "source": str(md_path.resolve()),
             "intro": intro,
@@ -385,74 +440,95 @@ def _render_chapters(
         }
         if plan is not None:
             key_data.update(mode="studio", plan_version=PLAN_VERSION, plan=asdict(plan))
-        music_intro = music is not None and track == 1
-        music_outro = music is not None and track == len(book.chapters)
-        if music is not None and (music_intro or music_outro):
-            key_data["music"] = {
-                "version": MUSIC_RENDER_VERSION,
-                "sha256": music.digest,
-                "fade_out_ms": studio_music.fade_out_ms,
-                "intro": music_intro,
-                "outro": music_outro,
-            }
-        key = fingerprint(key_data)
-        # A dry-run cache miss has no known music digest. Do not mistake a
-        # previous music-free boundary track for the requested auto rendering.
-        unknown_music = (
-            auto_music and music is None and track in (1, len(book.chapters))
-        )
-        if manifest and resume and not unknown_music and manifest.matches(path, key):
+        job = _ChapterJob(path, plan, key_data, first, last)
+        unknown_music = auto_music and music is None and job.boundary
+        if (
+            manifest is not None
+            and not unknown_music
+            and manifest.matches(path, job.key(music, studio_music))
+        ):
             continue
+        jobs.append(job)
+    return jobs
 
-        if dry_run:
-            speech_texts = (
-                plan.speech_texts if plan is not None else (intro, chapter.text, outro)
-            )
-            for text in speech_texts:
-                if text:
-                    chunks = (
-                        cache.pending_chunks(text)
-                        if cache
-                        else synthesizer.chunks(text)
-                    )
-                    characters += sum(map(len, chunks))
-                    requests += len(chunks)
-            continue
 
-        if plan is not None:
+def _pending_chunks(
+    jobs: list[_ChapterJob], synthesizer: SynthesisBackend, cache: SpeechCache | None
+) -> list[str]:
+    chunks = cache.pending_chunks if cache is not None else synthesizer.chunks
+    return [
+        chunk for job in jobs for text in job.speech_texts for chunk in chunks(text)
+    ]
+
+
+def _preflight(
+    out_dir: Path,
+    jobs: list[_ChapterJob],
+    chunks: list[str],
+    *,
+    output_format: AudioFormat,
+    synthesizer: SynthesisBackend,
+    cache: SpeechCache | None,
+    dry_run: bool,
+) -> None:
+    """Validate only resources needed by the planned auto-music run."""
+    if cache is not None:
+        cache.validate_targets(chunks, dry_run=dry_run)
+    if dry_run:
+        return
+    if jobs:
+        if output_format == "mp3" and shutil.which("ffmpeg") is None:
+            raise ValueError("FFmpeg wird für MP3 benötigt (im PATH).")
+        with tempfile.TemporaryDirectory(prefix=".md-to-audiobook-", dir=out_dir):
+            pass
+    if chunks:
+        synthesizer.preflight()
+
+
+def _render_chapters(
+    jobs: list[_ChapterJob],
+    *,
+    synthesis: _Synthesis,
+    studio_music: StudioMusic,
+    music: MusicAsset | None,
+    manifest: Manifest | None,
+    cache: SpeechCache | None,
+) -> None:
+    pause = AudioSegment.silent(duration=INTRO_OUTRO_PAUSE)
+    synthesizer = synthesis.synthesizer
+    for job in jobs:
+        if job.plan is not None:
             audio = render_track(
-                plan,
+                job.plan,
                 cache if cache is not None else synthesizer,
                 music=music.audio if music is not None else None,
-                intro=music_intro,
-                outro=music_outro,
+                intro=music is not None and job.first,
+                outro=music is not None and job.last,
                 fade_out_ms=studio_music.fade_out_ms,
             )
         else:
+            intro, text, outro = (
+                job.key_data[name] for name in ("intro", "text", "outro")
+            )
             audio = AudioSegment.silent(duration=0)
             if intro:
                 audio += synthesizer.synthesize(intro) + pause
-            audio += synthesizer.synthesize(chapter.text)
+            audio += synthesizer.synthesize(text)
             if outro:
                 audio += pause + synthesizer.synthesize(outro)
 
         audio = effects.normalize(audio, headroom=3.0)
         _export_chapter(
             audio,
-            path,
-            output_format=output_format,
-            title=chapter.title,
-            album=album,
-            author=author,
-            track=track,
+            job.path,
+            output_format=job.key_data["format"],
+            title=job.key_data["title"],
+            album=job.key_data["album"],
+            author=job.key_data["author"],
+            track=job.key_data["track"],
         )
-        if manifest:
-            manifest.record(path, key)
-
-    if dry_run:
-        _report_dry_run(
-            characters, requests, synthesis.backend, synthesis.price_per_million
-        )
+        if manifest is not None:
+            manifest.record(job.path, job.key(music, studio_music))
 
 
 def _report_dry_run(characters: int, requests: int, backend: str, price: int) -> None:

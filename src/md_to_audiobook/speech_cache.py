@@ -60,16 +60,24 @@ class SpeechCache:
     def _paths(self, key: str) -> tuple[Path, Path]:
         return self.directory / f"{key}.wav", self.directory / f"{key}.sha256"
 
-    def validate_targets(self, texts: Iterable[str]) -> None:
+    def validate_targets(self, chunks: Iterable[str], *, dry_run: bool) -> None:
         """Reject non-file destinations for planned speech chunks before music billing."""
-        keys = {self._key(chunk) for text in texts for chunk in self.chunks(text)}
+        keys = {self._key(chunk) for chunk in chunks}
         for key in keys:
             for path in self._paths(key):
                 if path.is_symlink() or (path.exists() and not path.is_file()):
                     raise ValueError(f"Ungültiger Sprach-Cache-Eintrag: {path}")
+        if keys and not dry_run:
+            self.directory.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                prefix=".md-to-audiobook-", dir=self.directory
+            ):
+                pass
 
     def _read(self, key: str) -> AudioSegment | None:
         wav, checksum = self._paths(key)
+        if any(path.is_symlink() or not path.is_file() for path in (wav, checksum)):
+            return None
         try:
             expected = checksum.read_text(encoding="ascii").strip()
             data = wav.read_bytes()

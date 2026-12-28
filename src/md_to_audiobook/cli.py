@@ -7,8 +7,6 @@ import tomllib
 from dataclasses import fields
 from pathlib import Path
 
-from pydub import AudioSegment
-
 from md_to_audiobook.direction import DEFAULT_STUDIO_PAUSES, StudioPauses
 from md_to_audiobook.google import google_settings
 from md_to_audiobook.music import (
@@ -17,7 +15,7 @@ from md_to_audiobook.music import (
     validate_google_project,
 )
 from md_to_audiobook.pipeline import DEFAULT_AUTHOR, generate_audiobook
-from md_to_audiobook.synthesis import LANGUAGES
+from md_to_audiobook.synthesis import LANGUAGES, validate_speaker
 
 DEFAULTS = {
     "output": Path("audio_kapitel"),
@@ -232,12 +230,7 @@ def resolve_settings(args: list[str] | None = None) -> dict:
     # Validate content before initializing the model.
     settings["input"].read_text(encoding="utf-8")
     if settings["backend"] == "xtts":
-        try:
-            with settings["speaker"].open("rb") as wav:
-                if len(AudioSegment.from_wav(wav)) == 0:
-                    raise ValueError("leere Audiodatei")
-        except Exception as exc:
-            raise ValueError(f"Ungültige WAV-Sprecherreferenz: {exc}") from exc
+        validate_speaker(settings["speaker"])
     if (
         not settings["dry_run"]
         and settings["format"] == "mp3"

@@ -453,3 +453,22 @@ def test_google_resume_reuses_successful_requests_inside_failed_paragraph(
     assert texts(client) == [second, outro]
     (reference,) = generate_audiobook(source, tmp_path / "reference", **settings)
     assert path.read_bytes() == reference.read_bytes()
+
+
+def test_google_preflight_initializes_client_without_synthesis(cloud):
+    factory, client, _ = cloud
+    backend = google.GoogleSynthesizer()
+    backend.preflight()
+    client.synthesize_speech.assert_not_called()
+    backend.synthesize("Text.")
+    factory.assert_called_once()
+    client.synthesize_speech.assert_called_once()
+
+
+def test_google_preflight_reports_missing_credentials(cloud):
+    factory, client, _ = cloud
+    factory.side_effect = auth_errors.DefaultCredentialsError("private details")
+    with pytest.raises(RuntimeError, match="Google-Authentifizierung") as exc:
+        google.GoogleSynthesizer().preflight()
+    assert "private details" not in str(exc.value)
+    client.synthesize_speech.assert_not_called()

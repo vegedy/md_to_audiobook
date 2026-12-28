@@ -83,6 +83,18 @@ def google_chunks(text: str, *, language: str) -> list[str]:
     return chunks
 
 
+def _google_sdk():
+    try:
+        from google.api_core import exceptions as api_errors
+        from google.auth import exceptions as auth_errors
+        from google.cloud import texttospeech
+    except ImportError:
+        raise RuntimeError(
+            "Google Cloud TTS fehlt. Installation: uv sync --extra google"
+        ) from None
+    return texttospeech, api_errors, auth_errors
+
+
 class GoogleSynthesizer:
     def __init__(
         self,
@@ -102,6 +114,24 @@ class GoogleSynthesizer:
             price for family, price in PRICES.items() if f"-{family}-" in self.voice
         )
 
+    def preflight(self) -> None:
+        texttospeech, _, auth_errors = _google_sdk()
+        try:
+            self._ensure_client(texttospeech)
+        except auth_errors.GoogleAuthError:
+            raise RuntimeError(
+                "Google-Authentifizierung fehlgeschlagen. ADC einrichten "
+                "(gcloud auth application-default login)."
+            ) from None
+        except Exception:  # noqa: BLE001
+            raise RuntimeError("Google TTS: Clientfehler.") from None
+
+    def _ensure_client(self, texttospeech):
+        if self._client is None:
+            self._client = texttospeech.TextToSpeechClient(
+                client_options={"api_endpoint": self.endpoint}
+            )
+
     def chunks(self, text: str) -> list[str]:
         return google_chunks(text, language=self.language)
 
@@ -112,20 +142,9 @@ class GoogleSynthesizer:
 
     def synthesize_chunk(self, chunk: str) -> AudioSegment:
         """Synthesize one already normalized API request, without adding a pause."""
+        texttospeech, api_errors, auth_errors = _google_sdk()
         try:
-            from google.api_core import exceptions as api_errors
-            from google.auth import exceptions as auth_errors
-            from google.cloud import texttospeech
-        except ImportError:
-            raise RuntimeError(
-                "Google Cloud TTS fehlt. Installation: uv sync --extra google"
-            ) from None
-
-        try:
-            if self._client is None:
-                self._client = texttospeech.TextToSpeechClient(
-                    client_options={"api_endpoint": self.endpoint}
-                )
+            self._ensure_client(texttospeech)
             request = {
                 "input": {"text": chunk},
                 "voice": {"language_code": self.language, "name": self.voice},

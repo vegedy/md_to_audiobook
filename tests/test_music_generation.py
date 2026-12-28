@@ -329,6 +329,9 @@ class MockSpeech:
         self.calls = []
         self.fail = False
 
+    def preflight(self):
+        pass
+
     def chunks(self, text):
         return [text]
 
@@ -891,6 +894,8 @@ def test_invalid_speech_cache_target_rejected_before_music(
     pipeline.generate_audiobook(source, out, **args)
     speech.calls.clear()
     target = next((out / ".md2audio-speech-cache").glob("*.wav"))
+    for chapter in out.glob("*.wav"):
+        chapter.unlink()
     target.unlink()
     target.mkdir()
     for checksum in (out / MUSIC_CACHE_NAME).glob("*.sha256"):
@@ -899,4 +904,237 @@ def test_invalid_speech_cache_target_rejected_before_music(
     with pytest.raises(ValueError, match="Sprach-Cache"):
         pipeline.generate_audiobook(source, out, **args, dry_run=dry_run)
     assert before == _snapshot(out)
+    assert len(google.calls) == 1 and not speech.calls
+
+
+def test_xtts_dependency_missing_before_music(tmp_path, monkeypatch):
+    import sys
+
+    source = _book(tmp_path)
+    speaker = tmp_path / "speaker.wav"
+    speaker.write_bytes(_wav(duration=500))
+    google = MockMusic()
+    monkeypatch.setattr(music_preparation, "LyriaBackend", lambda: google)
+    monkeypatch.setitem(sys.modules, "torch", None)
+    with pytest.raises(RuntimeError, match="uv sync --extra tts"):
+        pipeline.generate_audiobook(
+            source,
+            tmp_path / "out",
+            speaker_wav=speaker,
+            mode="studio",
+            studio_music=StudioMusic(
+                "auto", backend="google", google_project="my-project"
+            ),
+        )
+    assert not google.calls
+
+
+@pytest.mark.parametrize("speaker_data", [None, b"not a wav"])
+def test_python_speaker_validation_before_music(tmp_path, monkeypatch, speaker_data):
+    source = _book(tmp_path)
+    speaker = tmp_path / "speaker.wav"
+    if speaker_data is not None:
+        speaker.write_bytes(speaker_data)
+    google = MockMusic()
+    monkeypatch.setattr(music_preparation, "LyriaBackend", lambda: google)
+    with pytest.raises(ValueError, match="speaker|Sprecherreferenz"):
+        pipeline.generate_audiobook(
+            source,
+            tmp_path / "out",
+            speaker_wav=speaker,
+            mode="studio",
+            studio_music=StudioMusic(
+                "auto", backend="google", google_project="my-project"
+            ),
+        )
+    assert not google.calls
+
+
+def test_google_tts_dependency_missing_before_music(tmp_path, monkeypatch):
+    import sys
+
+    source = _book(tmp_path)
+    music = MockMusic()
+    monkeypatch.setattr(music_preparation, "StableAudioBackend", lambda: music)
+    monkeypatch.setitem(sys.modules, "google.cloud.texttospeech", None)
+    # The package may already have the submodule as an attribute.
+    if "google.cloud" in sys.modules:
+        monkeypatch.delattr(sys.modules["google.cloud"], "texttospeech", raising=False)
+    with pytest.raises(RuntimeError, match="uv sync --extra google"):
+        pipeline.generate_audiobook(
+            source,
+            tmp_path / "out",
+            backend="google",
+            mode="studio",
+            studio_music=StudioMusic("auto"),
+        )
+    assert not music.calls
+
+
+def test_speech_cache_permission_error_before_backends(
+    tmp_path, fake_backends, monkeypatch
+):
+    import tempfile
+
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    cache_dir = out / ".md2audio-speech-cache"
+    cache_dir.mkdir(parents=True)
+    speech, _, google = fake_backends
+    original = tempfile.TemporaryDirectory
+
+    def temporary_directory(*args, **kwargs):
+        if kwargs.get("dir") == cache_dir:
+            raise PermissionError("speech cache is read-only")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", temporary_directory)
+    with pytest.raises(PermissionError, match="read-only"):
+        pipeline.generate_audiobook(
+            source,
+            out,
+            resume=False,
+            mode="studio",
+            studio_music=StudioMusic(
+                "auto", backend="google", google_project="my-project"
+            ),
+        )
+    assert not google.calls and not speech.calls
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_resume_completed_ignores_invalid_unused_speech_targets(
+    tmp_path, fake_backends, monkeypatch, dry_run
+):
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    speech, _, google = fake_backends
+    args = {
+        "mode": "studio",
+        "resume": True,
+        "studio_music": StudioMusic(
+            "auto", backend="google", google_project="my-project"
+        ),
+    }
+    paths = pipeline.generate_audiobook(source, out, **args)
+    speech.calls.clear()
+    for target in (out / ".md2audio-speech-cache").glob("*.wav"):
+        target.unlink()
+        target.mkdir()
+    before = _snapshot(out)
+
+    def unexpected():
+        pytest.fail("unused speech backend must not be validated")
+
+    monkeypatch.setattr(speech, "preflight", unexpected)
+    assert pipeline.generate_audiobook(source, out, **args, dry_run=dry_run) == paths
+    assert _snapshot(out) == before
+    assert not speech.calls and len(google.calls) == 1
+
+
+def test_cached_speech_rerender_needs_no_tts_or_writable_speech_cache(
+    tmp_path, fake_backends, monkeypatch
+):
+    import tempfile
+
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    speech, _, google = fake_backends
+    args = {
+        "mode": "studio",
+        "resume": True,
+        "studio_music": StudioMusic(
+            "auto", backend="google", google_project="my-project"
+        ),
+    }
+    paths = pipeline.generate_audiobook(source, out, **args)
+    speech.calls.clear()
+    paths[0].unlink()
+    original = tempfile.TemporaryDirectory
+
+    def temporary_directory(*args, **kwargs):
+        if kwargs.get("dir") == out / ".md2audio-speech-cache":
+            pytest.fail("read-only speech cache needs no write probe")
+        return original(*args, **kwargs)
+
+    def unexpected():
+        pytest.fail("cached speech must not require TTS backend")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", temporary_directory)
+    monkeypatch.setattr(speech, "preflight", unexpected)
+    # Force a new music request while speech is fully cached.
+    args["studio_music"] = replace(args["studio_music"], style="gentle strings")
+    pipeline.generate_audiobook(source, out, **args)
+    assert paths[0].is_file() and not speech.calls and len(google.calls) == 2
+
+
+def test_missing_music_identical_digest_keeps_verified_chapters(
+    tmp_path, fake_backends, monkeypatch
+):
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    speech, _, google = fake_backends
+    monkeypatch.setattr(google, "generate", lambda _: _wav())
+    args = {
+        "mode": "studio",
+        "resume": True,
+        "studio_music": StudioMusic(
+            "auto", backend="google", google_project="my-project"
+        ),
+    }
+    pipeline.generate_audiobook(source, out, **args)
+    for checksum in (out / MUSIC_CACHE_NAME).glob("*.sha256"):
+        checksum.unlink()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("identical regenerated motif must not trigger rendering")
+
+    monkeypatch.setattr(pipeline, "_export_chapter", unexpected)
+    monkeypatch.setattr(speech, "preflight", unexpected)
+    pipeline.generate_audiobook(source, out, **args)
+
+
+def test_resume_missing_boundary_ignores_invalid_middle_cache(
+    tmp_path, fake_backends, monkeypatch
+):
+    from md_to_audiobook.speech_cache import SpeechCache
+
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    speech, _, google = fake_backends
+    args = {
+        "mode": "studio",
+        "resume": True,
+        "language": "en",
+        "studio_music": StudioMusic(
+            "auto", backend="google", google_project="my-project"
+        ),
+    }
+    paths = pipeline.generate_audiobook(source, out, **args)
+    assert "Middle." in speech.calls
+    synthesis = pipeline._prepare_synthesis(
+        backend="xtts",
+        speaker_wav=None,
+        device="auto",
+        language="en",
+        max_chars=pipeline.MAX_CHARS,
+        voice=None,
+        endpoint=None,
+    )
+    cache = SpeechCache(
+        out, speech, {**synthesis.settings, "speaker": None}, resume=True
+    )
+    target, _ = cache._paths(cache._key("Middle."))
+    target.unlink()
+    target.mkdir()
+    middle = paths[1].read_bytes()
+    speech.calls.clear()
+    paths[0].unlink()
+
+    def unexpected():
+        pytest.fail("only verified cached boundary speech is required")
+
+    monkeypatch.setattr(speech, "preflight", unexpected)
+    pipeline.generate_audiobook(source, out, **args)
+    assert paths[0].is_file() and paths[1].read_bytes() == middle
     assert len(google.calls) == 1 and not speech.calls

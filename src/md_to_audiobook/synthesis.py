@@ -34,6 +34,8 @@ LANGUAGES = (
 
 
 class SynthesisBackend(Protocol):
+    def preflight(self) -> None: ...
+
     def chunks(self, text: str) -> list[str]: ...
 
     def synthesize(self, text: str) -> AudioSegment: ...
@@ -57,9 +59,13 @@ class SpeechModel(Protocol):
     ) -> object: ...
 
 
-def load_xtts(device: Device) -> SpeechModel:
-    """Load XTTS using Coqui's own checkpoint handling."""
-    import torch
+def _xtts_runtime(device: Device):
+    """Check optional dependencies and resolve the device without loading weights."""
+    try:
+        import torch
+        from TTS.api import TTS
+    except ImportError:
+        raise RuntimeError("XTTS fehlt. Installation: uv sync --extra tts") from None
 
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -68,8 +74,23 @@ def load_xtts(device: Device) -> SpeechModel:
     elif device not in ("cpu", "cuda"):
         raise ValueError(f"Unbekanntes Gerät: {device}")
 
-    from TTS.api import TTS
+    return TTS, device
 
+
+def validate_speaker(path: Path | None) -> None:
+    if path is None or not path.is_file():
+        raise ValueError(f"speaker: vorhandene WAV-Datei erforderlich ({path})")
+    try:
+        with path.open("rb") as wav:
+            if not len(AudioSegment.from_wav(wav)):
+                raise ValueError("leere Audiodatei")
+    except Exception as exc:
+        raise ValueError(f"Ungültige WAV-Sprecherreferenz: {exc}") from exc
+
+
+def load_xtts(device: Device) -> SpeechModel:
+    """Load XTTS using Coqui's own checkpoint handling."""
+    TTS, device = _xtts_runtime(device)
     model = TTS(MODEL_NAME)
     model.to(device)
     return model
@@ -97,6 +118,10 @@ class Synthesizer:
         self.device = device
         self.max_chars = max_chars
         self._model: SpeechModel | None = None
+
+    def preflight(self) -> None:
+        validate_speaker(self.speaker_wav)
+        _xtts_runtime(self.device)
 
     def chunks(self, text: str) -> list[str]:
         return text_to_chunks(text, self.max_chars, language=self.language)

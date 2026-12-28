@@ -1,6 +1,7 @@
 """Prepare optional generated instrumental music without coupling it to TTS."""
 
 import secrets
+from dataclasses import dataclass
 
 from md_to_audiobook.markdown import StructuredBook
 from md_to_audiobook.music import (
@@ -8,6 +9,7 @@ from md_to_audiobook.music import (
     SEED_KEY_BYTES,
     MusicAsset,
     MusicBackend,
+    MusicRequest,
     StudioMusic,
     music_license,
     music_request,
@@ -17,6 +19,24 @@ from md_to_audiobook.music_google import LyriaBackend
 from md_to_audiobook.music_local import StableAudioBackend
 
 
+@dataclass(frozen=True)
+class MusicPreparation:
+    request: MusicRequest
+    asset: MusicAsset | None
+
+    def generate(self, cache: MusicCache) -> MusicAsset:
+        music = self.asset
+        if music is None:
+            backend: MusicBackend = (
+                LyriaBackend()
+                if self.request.backend == "google"
+                else StableAudioBackend()
+            )
+            music = cache.generate(self.request, backend)
+        print(f"Lizenzhinweis: {music_license(self.request.backend)}")
+        return music
+
+
 def prepare_music(
     cache: MusicCache,
     book: StructuredBook,
@@ -24,8 +44,8 @@ def prepare_music(
     settings: StudioMusic,
     *,
     dry_run: bool,
-) -> MusicAsset | None:
-    """Report cache status/costs and provide one verified motif.
+) -> MusicPreparation:
+    """Plan a motif and report cache status/costs without running a backend.
 
     Real runs hold the output directory's music lock across this call and
     rendering; dry-runs are read-only and use an ephemeral key on a cache miss.
@@ -44,11 +64,4 @@ def prepare_music(
         GOOGLE_MUSIC_PRICE_USD if request.backend == "google" and music is None else 0
     )
     print(f"Geschätzte Musikkosten: {price:.2f} USD (ohne Steuern)")
-    if not dry_run:
-        if music is None:
-            backend: MusicBackend = (
-                LyriaBackend() if request.backend == "google" else StableAudioBackend()
-            )
-            music = cache.generate(request, backend)
-        print(f"Lizenzhinweis: {music_license(request.backend)}")
-    return music
+    return MusicPreparation(request, music)

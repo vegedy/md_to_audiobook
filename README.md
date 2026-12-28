@@ -460,6 +460,15 @@ Manifest). Ein wartender Lauf prüft den Cache erneut und startet bei einem
 Hit keine zweite Musikgenerierung. Andere Modi sollten nicht gleichzeitig
 in denselben Ordner schreiben. Erkennbare Eingabe-/Ausgabekollisionen und
 ungültige Datei- bzw. Verzeichnisziele werden vor der Musikgenerierung geprüft.
+Nach Auswertung von Manifest und Caches werden nur noch ausstehende
+Sprachchunks auf gültige Cache-Ziele und (bei echten Läufen) Schreibbarkeit
+geprüft. Nur wenn Sprachsynthese nötig ist, prüft ein echter Auto-Lauf
+die TTS-Abhängigkeiten, bei XTTS die Sprecherreferenz und Geräteverfügbarkeit
+bzw. bei Google die Client-Initialisierung. Vollständig gecachte Sprache
+benötigt weder ein TTS-Modell noch Schreibrechte im Sprachcache.
+Bei einem Musikcache-Miss bleibt diese Planung konservativ, bis der
+tatsächliche Musik-Hash feststeht. Der Dry-run bleibt frei von Modell-
+und Cloud-Client-Initialisierung.
 Fehlende Backends, ungültiges Audio und API-Fehler führen zum Abbruch mit
 einem verständlichen Hinweis. Kein automatischer Cloud-Fallback, keine
 automatischen kostenpflichtigen Wiederholungsversuche.
