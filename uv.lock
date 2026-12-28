@@ -821,6 +821,7 @@ dependencies = [
     { name = "mutagen" },
     { name = "pydub" },
     { name = "pysbd" },
+    { name = "tzdata" },
 ]
 
 [package.optional-dependencies]
@@ -855,6 +856,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'tts'", specifier = ">=2.11.0", index = "https://download.pytorch.org/whl/cu128" },
     { name = "torchaudio", marker = "extra == 'tts'", specifier = ">=2.11.0", index = "https://download.pytorch.org/whl/cu128" },
     { name = "transformers", marker = "extra == 'tts'", specifier = "<5" },
+    { name = "tzdata" },
 ]
 provides-extras = ["tts", "google"]
 

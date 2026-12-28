@@ -85,6 +85,8 @@ uv run --locked md2audio --help
 | `--language` | XTTS: `de`; Google: `de-DE` (vollständiger Sprachcode, siehe unten) |
 | `--voice` | Nur Google: Name einer Stimme |
 | `--endpoint` | Nur Google: API-Hostname |
+| `--monthly-character-limit` | Nur Google: monatliche Zeichenobergrenze (Standard je SKU, 0 deaktiviert die Obergrenze) |
+| `--configure-usage` | Separater Verwaltungsaufruf: lokale Verbrauchsdatenbank initialisieren bzw. das aktuelle SKU-Limit ändern |
 | `--device` | Nur XTTS: `auto` (CUDA falls verfügbar, sonst CPU), `cpu` oder `cuda` |
 | `--author` | `Perplexity AI` |
 | `--config` | Optionale TOML-Datei |
@@ -513,8 +515,9 @@ Nur der erste und letzte Track werden durch Musikänderungen invalidiert.
   gültige Kapitel bleiben erhalten. Keine Eingabedateien dort ablegen.
   Parallele Läufe im selben Ausgabeordner werden nicht unterstützt.
 
-Das lokale monatliche Google-Zeichenlimit bleibt Gegenstand von Issue #11;
-die Dry-run-Schätzung berücksichtigt keine möglichen API-Retries.
+Das lokale monatliche Google-Zeichenlimit berücksichtigt denselben
+Sprachcache wie der Dry-run. Jeder tatsächlich begonnene API-Versuch
+(einschließlich Retries) wird separat reserviert.
 
 ### Hörvergleich Plain / Studio (manuell)
 
@@ -568,6 +571,13 @@ nur Fingerprints und Datei-Prüfsummen, keine Zugangsdaten.
 
 ### Verwendung
 
+Vor dem ersten Google-Dry-run bzw. der ersten Synthese einmalig die
+[Verbrauchsdatenbank initialisieren](#kosten-limits-und-wiederaufnahme):
+
+```bash
+uv run --locked md2audio --configure-usage
+```
+
 ```bash
 # Zuerst eine kostenfreie Schätzung (auch ohne SDK oder ADC möglich):
 uv run --locked md2audio examples/bericht.md --backend google --language de-DE --voice de-DE-Chirp3-HD-Orus --endpoint eu-texttospeech.googleapis.com --format mp3 --resume -o audio_google --dry-run
@@ -617,24 +627,139 @@ paths = generate_audiobook(
 
 ### Kosten, Limits und Wiederaufnahme
 
+**Einmalig vor der ersten Google-TTS-Nutzung (auch nach dem Upgrade):**
+
+```bash
+uv run --locked md2audio --configure-usage
+```
+
+Dieser Aufruf benötigt weder das Google-SDK noch ADC und erzeugt keine
+Cloud-Kosten. Er initialisiert die lokale Verbrauchsdatenbank atomar, ohne
+vorhandene Verbrauchsdaten zu löschen. Unter Linux muss das lokale
+Dateisystem für die Erstinitialisierung Hardlinks unterstützen.
+Nach einer fehlgeschlagenen Erstinitialisierung kann der Aufruf wiederholt
+werden. Fehlt die Datenbank bei einem regulären Lauf, wird keine neue
+angelegt und keine Google-TTS-Anfrage gesendet:
+Bei Datenverlust zuerst eine Sicherung wiederherstellen und nicht unbedacht
+neu initialisieren. Der Dry-run bleibt auch bei fehlender Datenbank
+schreib- und API-frei; er meldet das unbekannte Restkontingent als Fehler.
+
 Schätzung anhand der öffentlich angegebenen [Google-Tarife](https://cloud.google.com/text-to-speech/pricing)
 (Stand 25.12.2026), in USD je 1 Mio. Zeichen außerhalb der Freikontingente:
 
-| Stimme | Tarif |
-| --- | ---: |
-| Chirp 3 HD | 30 USD |
-| WaveNet | 4 USD |
-| Neural2 | 16 USD |
+| Stimme | Tarif | Monatliches Freikontingent | Lokales Standardlimit |
+| --- | ---: | ---: | ---: |
+| Chirp 3 HD | 30 USD | 1.000.000 | 950.000 |
+| WaveNet | 4 USD | 4.000.000 | 3.800.000 |
+| Neural2 | 16 USD | 1.000.000 | 950.000 |
+
+Das lokale Limit enthält standardmäßig einen Sicherheitspuffer von 5 %.
+Es gilt je Abrechnungs-SKU, nicht je Stimme, Sprache, Endpunkt,
+Google-Cloud-Projekt oder Ausgabeverzeichnis. WaveNet und Standard
+bzw. Neural2 und Polyglot teilen laut Google jeweils eine SKU; derzeit
+unterstützt dieses Backend nur Chirp 3 HD, WaveNet und Neural2.
+Der lokale Zähler fasst bewusst auch verschiedene Abrechnungskonten eines
+Betriebssystembenutzers zusammen (konservativer als Googles getrennte
+Freikontingente pro Abrechnungskonto).
 
 `--dry-run` zählt die tatsächlich vorgesehenen normalisierten Sprechtexte
 (einschließlich Intro/Outro und Leerzeichen). Zusammen mit `--resume`
 werden bereits verifizierte Kapitel nicht eingerechnet. Für eine zum geplanten
 Syntheselauf passende Schätzung müssen alle Einstellungen (insbesondere Format,
 Stimme und Endpunkt) identisch sein; nur der Dry-run-Modus ändert sich. Es erfolgt
-kein API-Aufruf, und auch Ausgabedateien oder Manifest werden nicht verändert.
+kein API-Aufruf, und auch Ausgabedateien, Manifest und Verbrauchsdatenbank
+werden nicht verändert. Der Dry-run zeigt das lokale Limit, den erfassten
+Verbrauch, das verbleibende Kontingent, den nächsten Abrechnungszeitraum
+und ob die geplanten Zeichen hineinpassen. Dies ist nur eine Momentaufnahme:
+Retries, andere parallele Läufe und ein Monatswechsel können das Ergebnis
+bis zur tatsächlichen Synthese ändern.
+
 Die Schätzung ist kein Kostendeckel: Freikontingente, Steuern, Änderungen
 der Tarife, Wiederholungen und tatsächlicher Verbrauch beeinflussen die
 Abrechnung. Prüfe die aktuellen Tarife vor der Synthese.
+
+#### Lokales monatliches Zeichenlimit
+
+Abweichende Limits werden über CLI oder TOML gesetzt; positive Ganzzahlen
+begrenzen die Zeichen pro SKU und Monat, `0` deaktiviert ausdrücklich nur
+die Obergrenze (die Datenbank wird weiterhin benötigt und alle Zeichen
+werden erfasst). XTTS benötigt keine Verbrauchsdatenbank.
+
+```toml
+backend = "google"
+voice = "de-DE-Chirp3-HD-Orus"
+monthly_character_limit = 950000
+```
+
+```bash
+uv run --locked md2audio examples/bericht.md --backend google --monthly-character-limit 850000 --dry-run
+```
+
+Das Limit wird bei der ersten Reservierung eines Monats für die SKU
+gespeichert. Unterschiedliche Limits in gleichzeitig laufenden Prozessen
+machen die Prüfung unsicher; daher werden abweichende Einstellungen im
+laufenden Monat abgelehnt. Um das Limit bewusst zu ändern (auch auf `0`),
+zuerst alle laufenden Synthesen beenden und separat konfigurieren:
+
+```bash
+uv run --locked md2audio --configure-usage --monthly-character-limit 850000
+# Für eine andere SKU die entsprechende Stimme (und ggf. Sprache) angeben:
+uv run --locked md2audio --configure-usage --voice de-DE-Wavenet-H --monthly-character-limit 3800000
+```
+
+Anschließend denselben Wert in CLI/TOML bzw. Python verwenden.
+Die Änderung gilt für den laufenden Abrechnungsmonat und erhält den
+bereits erfassten Verbrauch. Beim nächsten Monatswechsel greift erneut
+die Konfiguration des ersten Syntheselaufs. Limitänderungen invalidieren
+keine Audio-Caches oder Kapitel-Fingerprints.
+
+Für Python-Aufrufe kann die Datenbank ebenfalls einmalig außerhalb eines
+Dry-runs mit `from md_to_audiobook.usage import UsageLedger` und
+`UsageLedger().initialize()` initialisiert werden; `generate_audiobook()`
+und `GoogleSynthesizer` akzeptieren `monthly_character_limit` als
+optionalen Keyword-Parameter.
+
+**Speicherort und Datenschutz:**
+
+- Linux: `$XDG_STATE_HOME/md-to-audiobook/usage.sqlite3`, andernfalls
+  `~/.local/state/md-to-audiobook/usage.sqlite3`.
+- Windows: `%LOCALAPPDATA%/md-to-audiobook/usage.sqlite3` (Fallback
+  `~/AppData/Local/md-to-audiobook/usage.sqlite3`).
+- SQLite speichert ausschließlich Monatskennung, SKU, Limit und
+  reservierte Zeichensumme. Keine Sprechtexte, Zugangsdaten, Tokens oder
+  Projekt-IDs. Datei sichern, nur bei inaktiven Läufen kopieren und nicht
+  in Ausgabeverzeichnisse verschieben. Nicht gleichzeitig manuell bearbeiten.
+- Der Monatswechsel erfolgt um Mitternacht des ersten Tages nach
+  Pacific Time (`America/Los_Angeles`, mit Sommerzeit), entsprechend
+  der Zeitzone der [Google-Billing-Reports](https://cloud.google.com/billing/docs/how-to/reports).
+  Alte Monatszähler bleiben erhalten.
+
+Vor dem ersten Synthese-Aufruf wird die geplante Zeichensumme geprüft.
+Unmittelbar vor **jedem** API-Versuch werden die tatsächlich zu sendenden
+Zeichen atomar und dauerhaft reserviert; parallele Prozesse mit derselben
+Datenbank können das Limit nicht überschreiten. SDK- und gRPC-Retries
+sind deaktiviert; nur die expliziten Anwendungs-Retries bleiben aktiv.
+Bei Timeouts, sonstigen Fehlern oder Abbruch wird nichts zurückgebucht,
+da Google den Versuch bereits verarbeitet haben könnte. Ist das Kontingent
+unzureichend oder die Datenbank nicht zuverlässig les-/schreibbar, wird
+keine weitere TTS-Anfrage geschickt. Verifizierte Kapitel und Sprachchunks
+verbrauchen beim Resume kein zusätzliches Kontingent.
+
+**Grenzen:** Dieses lokale Limit ist keine Garantie für eine Google-Rechnung
+von 0 EUR. Die Datenbank kennt weder die tatsächlich von Google abgerechneten
+Zeichen noch Anfragen anderer Anwendungen, Betriebssystembenutzer oder
+Geräte. Bei gemeinsam genutzten Abrechnungskonten und bereits erfolgter
+Nutzung muss das Limit vor der Synthese entsprechend reduziert werden:
+Beispielsweise verbleiben bei 100.000 anderweitig verbrauchten
+Chirp-Zeichen 850.000 Zeichen als lokale Obergrenze mit Sicherheitspuffer.
+Bei bereits ausgeschöpftem Freikontingent nicht synthetisieren
+(`0` bedeutet ausdrücklich unbegrenzt, nicht gesperrt).
+Auch geänderte Google-Tarife/Freikontingente, abweichende Abrechnungszeiten
+(z. B. Anfragen unmittelbar am Monatswechsel), ungenaue Systemuhren oder
+Datenbankverlust können die lokale Bilanz von Googles tatsächlicher
+Abrechnung abweichen lassen. Die lokale Datenbank ist kein globaler
+Google-Abrechnungsschutz. Lyria und andere Cloud-Dienste werden separat
+abgerechnet und sind nicht durch das TTS-Zeichenlimit geschützt.
 
 Synchron werden maximal 5.000 UTF-8-Bytes pro Anfrage an Google gesendet;
 Absatz-/Satzgrenzen haben Vorrang, bei überlangen Sätzen Wortgrenzen.

@@ -114,12 +114,17 @@ def _prepare_synthesis(
     max_chars: int,
     voice: str | None,
     endpoint: str | None,
+    monthly_character_limit: int | None = None,
 ) -> _Synthesis:
     synthesizer: SynthesisBackend
     price_per_million = 0
     if backend == "xtts":
-        if voice is not None or endpoint is not None:
-            raise ValueError("voice und endpoint sind nur für Google TTS verfügbar.")
+        if any(
+            value is not None for value in (voice, endpoint, monthly_character_limit)
+        ):
+            raise ValueError(
+                "voice, endpoint und monthly_character_limit sind nur für Google TTS verfügbar."
+            )
         synthesizer = Synthesizer(
             speaker_wav=speaker_wav,
             device=device,
@@ -136,7 +141,12 @@ def _prepare_synthesis(
     elif backend == "google":
         if speaker_wav is not None or device != "auto" or max_chars != MAX_CHARS:
             raise ValueError("speaker_wav, device und max_chars sind XTTS-Optionen.")
-        google = GoogleSynthesizer(language=language, voice=voice, endpoint=endpoint)
+        google = GoogleSynthesizer(
+            language=language,
+            voice=voice,
+            endpoint=endpoint,
+            monthly_character_limit=monthly_character_limit,
+        )
         synthesizer = google
         language = google.language
         price_per_million = google.price_per_million
@@ -201,6 +211,7 @@ def generate_audiobook(
     backend: Literal["xtts", "google"] = "xtts",
     voice: str | None = None,
     endpoint: str | None = None,
+    monthly_character_limit: int | None = None,
     dry_run: bool = False,
     mode: Mode = "plain",
     studio_pauses: StudioPauses = DEFAULT_STUDIO_PAUSES,
@@ -229,6 +240,7 @@ def generate_audiobook(
         max_chars=max_chars,
         voice=voice,
         endpoint=endpoint,
+        monthly_character_limit=monthly_character_limit,
     )
     music_path = (
         studio_music.file if mode == "studio" and studio_music.mode == "file" else None
@@ -238,6 +250,7 @@ def generate_audiobook(
     if not book.chapters:
         if dry_run:
             _report_dry_run(0, 0, backend, synthesis.price_per_million)
+            _check_google_usage(synthesis, 0, dry_run=True)
         return []
 
     input_paths = [
@@ -310,8 +323,11 @@ def generate_audiobook(
             auto_music=auto_music,
             manifest=manifest,
         )
-        if dry_run or auto_music:
+        if dry_run or auto_music or backend == "google":
             chunks = _pending_chunks(jobs, synthesis.synthesizer, speech_cache)
+            characters = sum(map(len, chunks))
+            if not dry_run:
+                _check_google_usage(synthesis, characters, dry_run=False)
             if auto_music:
                 _preflight(
                     out_dir,
@@ -324,11 +340,12 @@ def generate_audiobook(
                 )
             if dry_run:
                 _report_dry_run(
-                    sum(map(len, chunks)),
+                    characters,
                     len(chunks),
                     synthesis.backend,
                     synthesis.price_per_million,
                 )
+                _check_google_usage(synthesis, characters, dry_run=True)
                 return paths
         if preparation is not None:
             music = preparation.generate(music_cache)
@@ -459,6 +476,22 @@ def _pending_chunks(
     return [
         chunk for job in jobs for text in job.speech_texts for chunk in chunks(text)
     ]
+
+
+def _check_google_usage(
+    synthesis: _Synthesis, characters: int, *, dry_run: bool
+) -> None:
+    synthesizer = synthesis.synthesizer
+    if isinstance(synthesizer, GoogleSynthesizer) and (characters or dry_run):
+        status = synthesizer.check_usage(characters, dry_run=dry_run)
+        if dry_run:
+            print(status.describe())
+            if status.fits(characters):
+                print(
+                    "Geplante Synthese liegt innerhalb des lokalen Limits (ohne Retries)."
+                )
+            else:
+                print("Geplante Synthese überschreitet das lokale Monatslimit.")
 
 
 def _preflight(

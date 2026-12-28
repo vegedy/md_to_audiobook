@@ -16,6 +16,7 @@ from md_to_audiobook.music import (
 )
 from md_to_audiobook.pipeline import DEFAULT_AUTHOR, generate_audiobook
 from md_to_audiobook.synthesis import LANGUAGES, validate_speaker
+from md_to_audiobook.usage import UsageLedger, validate_limit, voice_quota
 
 DEFAULTS = {
     "output": Path("audio_kapitel"),
@@ -88,6 +89,16 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--voice", help="Google-Stimme (z. B. de-DE-Chirp3-HD-Orus)")
     p.add_argument(
         "--endpoint", help="Google API-Hostname (z. B. eu-texttospeech.googleapis.com)"
+    )
+    p.add_argument(
+        "--monthly-character-limit",
+        type=int,
+        help="Google TTS: monatliche Zeichenobergrenze (0 = deaktiviert)",
+    )
+    p.add_argument(
+        "--configure-usage",
+        action="store_true",
+        help="Lokale Verbrauchsdatenbank initialisieren; optional aktuelles SKU-Limit ändern",
     )
     p.add_argument(
         "--dry-run",
@@ -168,7 +179,11 @@ def _read_studio(value: object, directory: Path) -> dict:
 def read_config(path: Path) -> dict:
     with path.open("rb") as file:
         config = tomllib.load(file)
-    allowed = (DEFAULTS.keys() - {"studio_music"}) | PATH_KEYS | {"voice", "endpoint"}
+    allowed = (
+        (DEFAULTS.keys() - {"studio_music"})
+        | PATH_KEYS
+        | {"voice", "endpoint", "monthly_character_limit"}
+    )
     unknown = config.keys() - allowed
     if unknown:
         raise ValueError(f"Unbekannte TOML-Schlüssel: {', '.join(sorted(unknown))}")
@@ -180,6 +195,8 @@ def read_config(path: Path) -> dict:
         if key in {"resume", "dry_run"}:
             if not isinstance(value, bool):
                 raise ValueError(f"{key} muss true oder false sein")
+        elif key == "monthly_character_limit":
+            validate_limit(value)
         elif not isinstance(value, str) or not value.strip():
             raise ValueError(f"{key} muss eine nichtleere Zeichenkette sein")
         if key in PATH_KEYS:
@@ -192,6 +209,19 @@ def resolve_settings(args: list[str] | None = None) -> dict:
     # argparse on Python 3.11 may convert a suppressed positional default to Path.
     if options["input"] is None:
         del options["input"]
+    if options.pop("configure_usage", False):
+        allowed = {"voice", "language", "monthly_character_limit"}
+        if options.keys() - allowed:
+            raise ValueError("--configure-usage ist ein separater Verwaltungsaufruf.")
+        if "monthly_character_limit" in options:
+            _, voice, _ = google_settings(
+                options.get("language", "de"), options.get("voice"), None
+            )
+            sku, limit = voice_quota(voice, options["monthly_character_limit"])
+            return {"configure_usage": True, "sku": sku, "limit": limit}
+        if options:
+            raise ValueError("Stimmenwahl benötigt --monthly-character-limit.")
+        return {"configure_usage": True}
     config_path = options.pop("config", None)
     provided = (read_config(config_path) if config_path else {}) | options
     studio_music = StudioMusic(
@@ -217,9 +247,14 @@ def resolve_settings(args: list[str] | None = None) -> dict:
         settings["language"], settings["voice"], settings["endpoint"] = google_settings(
             settings["language"], settings.get("voice"), settings.get("endpoint")
         )
+        _, settings["monthly_character_limit"] = voice_quota(
+            settings["voice"], settings.get("monthly_character_limit")
+        )
     else:
-        if {"voice", "endpoint"} & provided.keys():
-            raise ValueError("voice und endpoint sind nur für Google TTS verfügbar.")
+        if {"voice", "endpoint", "monthly_character_limit"} & provided.keys():
+            raise ValueError(
+                "voice, endpoint und monthly_character_limit sind nur für Google TTS verfügbar."
+            )
         if settings["language"] not in LANGUAGES:
             raise ValueError(f"Unbekannte XTTS-Sprache: {settings['language']}")
     required = ("input", "speaker") if settings["backend"] == "xtts" else ("input",)
@@ -246,6 +281,14 @@ def resolve_settings(args: list[str] | None = None) -> dict:
 def main(args: list[str] | None = None) -> int:
     try:
         settings = resolve_settings(args)
+        if settings.get("configure_usage"):
+            ledger = UsageLedger()
+            if "limit" in settings:
+                print(ledger.set_limit(settings["sku"], settings["limit"]).describe())
+            else:
+                ledger.initialize()
+                print(f"Google-TTS-Verbrauchsdatenbank initialisiert: {ledger.path}")
+            return 0
         paths = generate_audiobook(
             settings["input"],
             settings["output"],
@@ -258,6 +301,7 @@ def main(args: list[str] | None = None) -> int:
             backend=settings["backend"],
             voice=settings.get("voice"),
             endpoint=settings.get("endpoint"),
+            monthly_character_limit=settings.get("monthly_character_limit"),
             dry_run=settings["dry_run"],
             mode=settings["mode"],
             studio_pauses=settings["studio"],
