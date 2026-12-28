@@ -6,11 +6,14 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from md_to_audiobook.music import LOCAL_CFG_SCALE, LOCAL_STEPS, MUSIC_HELP, MusicRequest
+from md_to_audiobook.music import MUSIC_HELP, LocalMusicParameters, MusicRequest
 
 
 class StableAudioBackend:
     def generate(self, request: MusicRequest) -> bytes:
+        params = request.parameters
+        if not isinstance(params, LocalMusicParameters):
+            raise TypeError("Lokaler Musikrequest erforderlich.")
         # No model dependencies in the audiobook process, or simultaneous GPU
         # residency with XTTS. The user installs the upstream CLI separately.
         command = shutil.which("stable-audio")
@@ -27,23 +30,25 @@ class StableAudioBackend:
                     [
                         command,
                         "--model",
-                        "small-music",
+                        params.model,
                         "--device",
-                        str(request.device),
+                        params.device,
                         "--prompt",
                         request.prompt,
                         "--duration",
-                        str(request.duration_seconds),
+                        str(params.duration_seconds),
                         "--seed",
                         str(request.seed),
                         "--steps",
-                        str(LOCAL_STEPS),
+                        str(params.steps),
                         "--cfg-scale",
-                        str(LOCAL_CFG_SCALE),
+                        str(params.cfg_scale),
                         "--batch-size",
                         "1",
-                        "--chunked-decode",
-                        *(["--no-half"] if request.device == "cpu" else []),
+                        "--chunked-decode"
+                        if params.chunked_decode
+                        else "--no-chunked-decode",
+                        *(["--no-half"] if params.device == "cpu" else []),
                         "--output",
                         str(path),
                     ],

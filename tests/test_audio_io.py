@@ -127,3 +127,15 @@ def test_generated_float_wav_rejects_bad_data(data):
 
     with pytest.raises(ValueError):
         normalize_generated_wav(data)
+
+
+@pytest.mark.parametrize("extensible", [False, True])
+def test_invalid_sample_rate_in_integer_pcm(extensible):
+    from md_to_audiobook.audio_io import normalize_generated_wav
+
+    data = bytearray(_wav(2, 1, extensible=extensible))
+    struct.pack_into("<II", data, data.index(b"fmt ") + 12, 0, 0)
+    with pytest.raises(ValueError, match="Samplerate"):
+        read_pcm_wav(bytes(data))
+    with pytest.raises(ValueError):
+        normalize_generated_wav(bytes(data))

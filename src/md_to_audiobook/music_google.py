@@ -3,9 +3,8 @@
 import base64
 
 from md_to_audiobook.music import (
-    GOOGLE_MODEL,
     MUSIC_HELP,
-    NEGATIVE_PROMPT,
+    GoogleMusicParameters,
     MusicRequest,
     validate_google_project,
 )
@@ -19,6 +18,9 @@ class _GoogleMusicError(RuntimeError):
 
 class LyriaBackend:
     def generate(self, request: MusicRequest) -> bytes:
+        params = request.parameters
+        if not isinstance(params, GoogleMusicParameters):
+            raise TypeError("Google-Musikrequest erforderlich.")
         try:
             import google.auth
             from google.auth.transport.requests import AuthorizedSession
@@ -29,16 +31,16 @@ class LyriaBackend:
             ) from None
 
         # No arbitrary endpoint: the ADC access token must only be sent to Google.
-        project = validate_google_project(request.google_project)
+        project = validate_google_project(params.project)
         url = (
-            f"https://aiplatform.googleapis.com/v1/projects/{project}/locations/global"
-            f"/publishers/google/models/{GOOGLE_MODEL}:predict"
+            f"https://aiplatform.googleapis.com/v1/projects/{project}/locations/{params.location}"
+            f"/publishers/google/models/{params.model}:predict"
         )
         body = {
             "instances": [
                 {
                     "prompt": request.prompt,
-                    "negative_prompt": NEGATIVE_PROMPT,
+                    "negative_prompt": params.negative_prompt,
                     "seed": request.seed,
                 }
             ]

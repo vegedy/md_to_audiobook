@@ -51,11 +51,14 @@ def _pcm_stream(data: bytes) -> io.BytesIO:
 
 def read_pcm_wav(data: bytes) -> AudioSegment:
     with wave.open(_pcm_stream(data), "rb") as wav:
-        frames = wav.readframes(wav.getnframes())
+        rate = wav.getframerate()
+        if rate <= 0:
+            raise ValueError("Ungültige WAV-Samplerate.")
         width = wav.getsampwidth()
         channels = wav.getnchannels()
         if width not in (1, 2, 3, 4) or channels not in (1, 2):
             raise ValueError("Nur Mono-/Stereo-PCM (8, 16, 24 oder 32 Bit) erlaubt.")
+        frames = wav.readframes(wav.getnframes())
         if len(frames) != wav.getnframes() * width * channels:
             raise ValueError("Unvollständige WAV-Datei.")
         if width == 1:
@@ -64,7 +67,7 @@ def read_pcm_wav(data: bytes) -> AudioSegment:
         return AudioSegment(
             data=frames,
             sample_width=width,
-            frame_rate=wav.getframerate(),
+            frame_rate=rate,
             channels=channels,
         )
 

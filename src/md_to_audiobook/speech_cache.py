@@ -3,6 +3,7 @@
 import hashlib
 import tempfile
 import wave
+from collections.abc import Iterable
 from pathlib import Path
 
 from pydub import AudioSegment
@@ -58,6 +59,14 @@ class SpeechCache:
 
     def _paths(self, key: str) -> tuple[Path, Path]:
         return self.directory / f"{key}.wav", self.directory / f"{key}.sha256"
+
+    def validate_targets(self, texts: Iterable[str]) -> None:
+        """Reject non-file destinations for planned speech chunks before music billing."""
+        keys = {self._key(chunk) for text in texts for chunk in self.chunks(text)}
+        for key in keys:
+            for path in self._paths(key):
+                if path.is_symlink() or (path.exists() and not path.is_file()):
+                    raise ValueError(f"Ungültiger Sprach-Cache-Eintrag: {path}")
 
     def _read(self, key: str) -> AudioSegment | None:
         wav, checksum = self._paths(key)

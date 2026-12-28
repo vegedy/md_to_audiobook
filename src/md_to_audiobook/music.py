@@ -1,6 +1,7 @@
 """Instrumental assets, music settings and deterministic generation requests."""
 
 import hashlib
+import hmac
 import os
 import re
 import shutil
@@ -21,12 +22,9 @@ MusicMode = Literal["off", "file", "auto"]
 MusicBackendName = Literal["local", "google"]
 MusicDevice = Literal["auto", "cpu", "cuda"]
 MUSIC_RENDER_VERSION = 3
-MUSIC_GENERATION_VERSION = 1
+MUSIC_GENERATION_VERSION = 2
 MUSIC_DURATION_SECONDS = 30
-LOCAL_STEPS = 8
-LOCAL_CFG_SCALE = 1.0
-LOCAL_MODEL = "stable-audio-3-small-music"
-GOOGLE_MODEL = "lyria-002"
+SEED_KEY_BYTES = 32
 GOOGLE_MUSIC_PRICE_USD = 0.06
 NEGATIVE_PROMPT = "vocals, singing, speech, lyrics, jarring sound effects"
 MUSIC_HELP = "Alternativ --music off oder --music file --music-file DATEI verwenden."
@@ -95,32 +93,55 @@ class MusicAsset:
 
 
 @dataclass(frozen=True)
+class LocalMusicParameters:
+    device: Literal["cpu", "cuda"]
+    model: str = "small-music"
+    duration_seconds: int = MUSIC_DURATION_SECONDS
+    steps: int = 8
+    cfg_scale: float = 1.0
+    chunked_decode: bool = True
+
+
+@dataclass(frozen=True)
+class GoogleMusicParameters:
+    project: str
+    model: str = "lyria-002"
+    location: Literal["global"] = "global"
+    negative_prompt: str = NEGATIVE_PROMPT
+    # Lyria has a fixed clip length, not a configurable request duration.
+    duration_seconds: int = MUSIC_DURATION_SECONDS
+
+
+@dataclass(frozen=True)
 class MusicRequest:
-    backend: MusicBackendName
-    model: str
     prompt: str
     seed: int
     book_id: str
-    duration_seconds: int = MUSIC_DURATION_SECONDS
-    device: str | None = None
-    google_project: str | None = None
+    parameters: LocalMusicParameters | GoogleMusicParameters
+
+    @property
+    def backend(self) -> MusicBackendName:
+        return (
+            "local" if isinstance(self.parameters, LocalMusicParameters) else "google"
+        )
+
+    @property
+    def model(self) -> str:
+        return self.parameters.model
+
+    @property
+    def minimum_duration_ms(self) -> int:
+        # Allow small variations in the actual clip length, but reject fragments.
+        return self.parameters.duration_seconds * 900
 
     @property
     def key(self) -> str:
-        # The effective prompt is versioned independently of the rendering.
+        # Serialize the same parameters that the adapters actually use.
         return fingerprint(
             {
                 "version": MUSIC_GENERATION_VERSION,
+                "backend": self.backend,
                 "request": asdict(self),
-                "parameters": (
-                    {"negative_prompt": NEGATIVE_PROMPT, "location": "global"}
-                    if self.backend == "google"
-                    else {
-                        "steps": LOCAL_STEPS,
-                        "cfg_scale": LOCAL_CFG_SCALE,
-                        "chunked_decode": True,
-                    }
-                ),
             }
         )
 
@@ -141,6 +162,10 @@ _STYLES = (
             "technology",
             "learning",
             "machine",
+            "maschinelles lernen",
+            "maschinenlernen",
+            "ki",
+            "ai",
             "software",
             "algorithm",
             "daten",
@@ -206,7 +231,15 @@ def music_style(title: str, headings: tuple[str, ...]) -> str:
 
     def matches(text: str, keywords: tuple[str, ...]) -> int:
         return sum(
-            bool(re.search(r"\b" + re.escape(keyword), text)) for keyword in keywords
+            bool(
+                re.search(
+                    r"\b"
+                    + re.escape(keyword)
+                    + (r"\b" if keyword in {"ki", "ai"} else ""),
+                    text,
+                )
+            )
+            for keyword in keywords
         )
 
     scores = [
@@ -217,11 +250,24 @@ def music_style(title: str, headings: tuple[str, ...]) -> str:
 
 
 def music_request(
-    book: StructuredBook, title: str, settings: StudioMusic
+    book: StructuredBook, title: str, settings: StudioMusic, *, seed_key: bytes
 ) -> MusicRequest:
+    if len(seed_key) != SEED_KEY_BYTES:
+        raise ValueError("Musik-Seed-Schlüssel muss 32 Byte lang sein.")
     headings = tuple(chapter.heading for chapter in book.chapters if chapter.heading)
+    # The full readable document identity stays local. Two different texts with
+    # identical headings/style must not be assigned the same book fingerprint.
     book_id = fingerprint(
-        {"title": _normalized(title), "headings": [_normalized(h) for h in headings]}
+        {
+            "title": title,
+            "chapters": [
+                {
+                    "heading": chapter.heading,
+                    "text": chapter.text,
+                }
+                for chapter in book.chapters
+            ],
+        }
     )
     style = (
         " ".join(settings.style.split())
@@ -233,22 +279,22 @@ def music_request(
         f"{style}. Gentle, memorable, unobtrusive arrangement, steady dynamics, "
         "no vocals, no singing, no speech, no lyrics."
     )
-    # Stable seed in the signed 32-bit range supported by both providers.
-    seed = int(book_id[:8], 16) & 0x7FFFFFFF
-    return MusicRequest(
-        backend=settings.backend,
-        model=LOCAL_MODEL if settings.backend == "local" else GOOGLE_MODEL,
-        prompt=prompt,
-        seed=seed,
-        book_id=book_id,
-        # CPU is a conservative default even on systems with a small GPU.
-        device=("cpu" if settings.device == "auto" else settings.device)
-        if settings.backend == "local"
-        else None,
-        google_project=google_music_project(settings)
-        if settings.backend == "google"
-        else None,
+    # HMAC prevents an external provider from testing guesses about document
+    # metadata against the seed without the locally stored random key.
+    seed = (
+        int.from_bytes(
+            hmac.digest(seed_key, bytes.fromhex(book_id), "sha256")[:4], "big"
+        )
+        & 0x7FFFFFFF
     )
+    parameters: LocalMusicParameters | GoogleMusicParameters
+    if settings.backend == "local":
+        parameters = LocalMusicParameters(
+            "cuda" if settings.device == "cuda" else "cpu"
+        )
+    else:
+        parameters = GoogleMusicParameters(google_music_project(settings))
+    return MusicRequest(prompt, seed, book_id, parameters)
 
 
 def music_license(backend: MusicBackendName) -> str:
@@ -265,15 +311,20 @@ def music_license(backend: MusicBackendName) -> str:
     )
 
 
-def _asset(data: bytes, audio: AudioSegment) -> MusicAsset:
-    if len(audio) < 20 or not audio.max:
+def _asset(audio: AudioSegment, digest: str, minimum_ms: int = 20) -> MusicAsset:
+    if len(audio) < minimum_ms or not audio.max:
         raise ValueError("leere, zu kurze oder vollständig stumme Audiodatei")
-    return MusicAsset(audio, hashlib.sha256(data).hexdigest())
+    return MusicAsset(audio, digest)
 
 
-def wav_music_asset(data: bytes) -> MusicAsset:
-    """Validate generated/cached PCM-WAV and hash exactly the validated bytes."""
-    return _asset(data, read_pcm_wav(data))
+def wav_music_asset(
+    data: bytes, *, minimum_ms: int = 20, expected_digest: str | None = None
+) -> MusicAsset:
+    """Verify the optional checksum before decoding and validate audio duration."""
+    digest = hashlib.sha256(data).hexdigest()
+    if expected_digest is not None and digest != expected_digest:
+        raise ValueError("Ungültige Musik-Prüfsumme.")
+    return _asset(read_pcm_wav(data), digest, minimum_ms)
 
 
 def load_music(path: Path) -> MusicAsset:
@@ -315,7 +366,7 @@ def load_music(path: Path) -> MusicAsset:
         audio = AudioSegment(
             data=result.stdout, sample_width=2, frame_rate=44100, channels=2
         )
-        return _asset(data, audio)
+        return _asset(audio, hashlib.sha256(data).hexdigest())
     except (
         OSError,
         EOFError,

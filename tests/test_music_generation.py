@@ -2,8 +2,12 @@
 
 import base64
 import hashlib
+import multiprocessing
+import struct
 import subprocess
+import time
 from dataclasses import replace
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
@@ -11,33 +15,50 @@ import pytest
 from pydub import AudioSegment
 from pydub.generators import Sine
 
-from md_to_audiobook import music_local, pipeline
+from md_to_audiobook import music_local, music_preparation, pipeline
 from md_to_audiobook.markdown import parse_structured_markdown
 from md_to_audiobook.music import StudioMusic, music_request, music_style
-from md_to_audiobook.music_cache import MUSIC_CACHE_NAME, MusicCache
+from md_to_audiobook.music_cache import (
+    LOCK_NAME,
+    MUSIC_CACHE_NAME,
+    SEED_KEY_NAME,
+    MusicCache,
+)
 from md_to_audiobook.music_google import LyriaBackend
 from md_to_audiobook.music_local import StableAudioBackend
 
 
-def _wav(frequency=260):
+@lru_cache(maxsize=32)
+def _wav(frequency=260, duration=30000):
     with BytesIO() as file:
-        Sine(frequency).to_audio_segment(duration=500, volume=-12).export(
-            file, format="wav"
-        )
+        Sine(frequency, sample_rate=8000).to_audio_segment(
+            duration=duration, volume=-12
+        ).export(file, format="wav")
         return file.getvalue()
 
 
-def _request(**kwargs):
+TEST_SEED_KEY = b"a" * 32
+
+
+def _request(*, seed_key=TEST_SEED_KEY, **kwargs):
     book = parse_structured_markdown(
         "# Deep Learning\n\n## SECRET_HEADING\n\nSECRET_BODY"
     )
-    return music_request(book, book.title, StudioMusic(mode="auto", **kwargs))
+    return music_request(
+        book, book.title, StudioMusic(mode="auto", **kwargs), seed_key=seed_key
+    )
 
 
 @pytest.mark.parametrize(
     ("title", "headings", "style"),
     [
         ("Deep Learning", (), "electronic ambient"),
+        ("Maschinelles Lernen", (), "electronic ambient"),
+        ("KI", (), "electronic ambient"),
+        ("KI-Modelle", (), "electronic ambient"),
+        ("Künstliche Intelligenz", (), "electronic ambient"),
+        ("Kinder und Kino", (), "neutral ambient"),
+        ("Artificial intelligence", (), "electronic ambient"),
         ("Grundlagen der Physik", (), "atmospheric instrumental"),
         ("Einführung in die Philosophie", (), "minimalist piano"),
         ("Geschichte Europas", (), "cinematic chamber orchestra"),
@@ -57,8 +78,8 @@ def test_request_is_deterministic_private_and_versioned(monkeypatch):
     req = _request()
     assert req == _request()
     assert req.key == _request().key
-    assert req.device == "cpu"
-    assert req.duration_seconds == 30
+    assert req.parameters.device == "cpu"
+    assert req.parameters.duration_seconds == 30
     assert 0 <= req.seed <= 2**31 - 1
     assert "Deep Learning" not in req.prompt
     assert "SECRET_HEADING" not in req.prompt
@@ -72,18 +93,29 @@ def test_request_is_deterministic_private_and_versioned(monkeypatch):
     assert _request(device="cpu", fade_out_ms=1500).key == req.key
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "example-project")
     google = _request(backend="google")
-    assert google.google_project == "example-project"
+    assert google.parameters.project == "example-project"
     assert google.model == "lyria-002"
     assert google.key != req.key
     assert google.key == _request(backend="google", device="cuda").key
     assert _request(backend="google", google_project="other-project").key != google.key
-    # Changing prose alone never triggers a new motif; metadata changes do.
+    # Different readable documents are distinct even with identical metadata and style.
     other = parse_structured_markdown(
         "# Deep Learning\n\n## SECRET_HEADING\n\nDifferent body."
     )
     changed = parse_structured_markdown("# Deep Learning\n\n## Changed\n\nText.")
-    assert music_request(other, other.title, StudioMusic("auto")).key == req.key
-    assert music_request(changed, changed.title, StudioMusic("auto")).key != req.key
+    other_request = music_request(
+        other, other.title, StudioMusic("auto"), seed_key=TEST_SEED_KEY
+    )
+    changed_request = music_request(
+        changed, changed.title, StudioMusic("auto"), seed_key=TEST_SEED_KEY
+    )
+    assert other_request.prompt == req.prompt == changed_request.prompt
+    assert other_request.seed != req.seed and other_request.key != req.key
+    assert changed_request.seed != req.seed and changed_request.key != req.key
+    # The outgoing seed is keyed, not a public hash of the document. Different
+    # independent cache secrets cannot be used to correlate the same book.
+    assert _request(seed_key=b"b" * 32).seed != req.seed
+    assert req.seed != int(req.book_id[:8], 16) & 0x7FFFFFFF
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT")
     with pytest.raises(ValueError, match="Google-Musik benötigt"):
         _request(backend="google")
@@ -287,7 +319,9 @@ def test_cache_rejects_bad_audio(tmp_path, monkeypatch, data):
     monkeypatch.setattr(backend, "generate", lambda _: data)
     with pytest.raises(RuntimeError, match="PCM-WAV"):
         cache.generate(_request(), backend)
-    assert not list(cache.directory.iterdir())
+    assert not list(cache.directory.glob("*.wav"))
+    assert not list(cache.directory.glob("*.sha256"))
+    assert not list(cache.directory.glob(".md-to-audiobook-*"))
 
 
 class MockSpeech:
@@ -314,8 +348,8 @@ def fake_backends(monkeypatch):
     local = MockMusic()
     google = MockMusic()
     monkeypatch.setattr(pipeline, "Synthesizer", lambda **kwargs: speech)
-    monkeypatch.setattr(pipeline, "StableAudioBackend", lambda: local)
-    monkeypatch.setattr(pipeline, "LyriaBackend", lambda: google)
+    monkeypatch.setattr(music_preparation, "StableAudioBackend", lambda: local)
+    monkeypatch.setattr(music_preparation, "LyriaBackend", lambda: google)
     return speech, local, google
 
 
@@ -438,7 +472,10 @@ def test_generation_failure_does_not_begin_tts_or_fallback(tmp_path, fake_backen
             source, out, mode="studio", studio_music=StudioMusic("auto")
         )
     assert len(local.calls) == 1 and not google.calls and not speech.calls
-    assert not _snapshot(out)
+    assert not list(out.glob("*.wav"))
+    assert not list((out / MUSIC_CACHE_NAME).glob("*.wav"))
+    assert not list((out / MUSIC_CACHE_NAME).glob("*.sha256"))
+    assert not (out / ".md2audio-manifest.json").exists()
 
 
 def test_successful_music_survives_speech_failure(tmp_path, fake_backends):
@@ -481,3 +518,385 @@ def test_off_plain_and_empty_avoid_generation(tmp_path, fake_backends):
     )
     assert not google.calls and not local.calls
     assert not (tmp_path / "empty").exists()
+
+
+def _zero_sample_rate_wav():
+    data = bytearray(_wav())
+    struct.pack_into("<II", data, data.index(b"fmt ") + 12, 0, 0)
+    return bytes(data)
+
+
+@pytest.mark.parametrize("valid_checksum", [True, False])
+def test_invalid_pcm_recovered_from_cache(tmp_path, valid_checksum):
+    cache = MusicCache(tmp_path, [])
+    request = _request()
+    backend = MockMusic()
+    asset = cache.generate(request, backend)
+    wav = cache.directory / f"{request.key}.wav"
+    damaged = _zero_sample_rate_wav()
+    wav.write_bytes(damaged)
+    if valid_checksum:
+        wav.with_suffix(".sha256").write_text(
+            hashlib.sha256(damaged).hexdigest(), encoding="ascii"
+        )
+    assert cache.read(request) is None
+    repaired = cache.generate(request, backend)
+    assert repaired.digest != asset.digest
+    assert cache.read(request).digest == repaired.digest
+    assert len(backend.calls) == 2
+
+
+def test_checksum_mismatch_skips_decoding(tmp_path, monkeypatch):
+    from md_to_audiobook import music
+
+    cache = MusicCache(tmp_path, [])
+    request = _request()
+    cache.generate(request, MockMusic())
+    wav = cache.directory / f"{request.key}.wav"
+    wav.write_bytes(b"not valid audio")
+    monkeypatch.setattr(
+        music, "read_pcm_wav", lambda _: pytest.fail("must verify hash before decoding")
+    )
+    assert cache.read(request) is None
+
+
+@pytest.mark.parametrize("backend_name", ["local", "google"])
+@pytest.mark.parametrize("duration", [20, 500, 26999])
+def test_generated_motif_too_short(tmp_path, backend_name, duration):
+    cache = MusicCache(tmp_path, [])
+    backend = MockMusic()
+    backend.generate = lambda _: _wav(duration=duration)
+    req = _request(backend=backend_name, google_project="my-project")
+    with pytest.raises(RuntimeError, match="zu kurzes"):
+        cache.generate(req, backend)
+    assert cache.read(req) is None
+    # Even a fragment with a valid checksum must not count as a cache hit.
+    wav = cache.directory / f"{req.key}.wav"
+    data = _wav(duration=duration)
+    wav.write_bytes(data)
+    wav.with_suffix(".sha256").write_text(
+        hashlib.sha256(data).hexdigest(), encoding="ascii"
+    )
+    assert cache.read(req) is None
+
+
+def test_generated_motif_rejects_bad_sample_rate(tmp_path):
+    backend = MockMusic()
+    backend.generate = lambda _: _zero_sample_rate_wav()
+    with pytest.raises(RuntimeError, match="PCM-WAV"):
+        MusicCache(tmp_path, []).generate(_request(), backend)
+
+
+def test_seed_key_persisted_and_dry_run_read_only(tmp_path):
+    cache = MusicCache(tmp_path, [])
+    assert cache.read_seed_key() is None and not cache.directory.exists()
+    key = cache.ensure_seed_key()
+    assert len(key) == 32
+    assert (cache.directory / SEED_KEY_NAME).read_bytes() == key
+    assert MusicCache(tmp_path, []).ensure_seed_key() == key
+    # A missing/damaged secret invalidates the old seed; reading never repairs it.
+    cache.seed_path.write_bytes(b"damaged")
+    assert cache.read_seed_key() is None and cache.seed_path.read_bytes() == b"damaged"
+    new_key = cache.ensure_seed_key()
+    assert new_key != key and len(new_key) == 32
+
+
+def _concurrent_music_worker(
+    source, out, start, entered, release, call_log, results, index, through_pipeline
+):
+    # Spawn processes rather than only testing threads: the native Windows/Linux
+    # lock and two distinct backend instances must cooperate.
+    cache = MusicCache(Path(out), [])
+    book = parse_structured_markdown(source.read_text(encoding="utf-8"))
+    settings = StudioMusic("auto", backend="google", google_project="my-project")
+
+    class Backend:
+        def generate(self, request):
+            with Path(call_log).open("a", encoding="ascii") as file:
+                file.write(f"{index}\n")
+            entered.set()
+            if not release.wait(30):
+                raise RuntimeError("test timeout")
+            return _wav(260 + index)
+
+    try:
+        if through_pipeline:
+            # Patch inside the spawned process, not in the parent.
+            pipeline.Synthesizer = lambda **kwargs: MockSpeech()
+            music_preparation.LyriaBackend = Backend
+            start.wait(30)
+            paths = pipeline.generate_audiobook(
+                source, out, mode="studio", studio_music=settings, resume=True
+            )
+            assert all(path.is_file() for path in paths)
+            request = music_request(
+                book, book.title, settings, seed_key=cache.read_seed_key()
+            )
+            asset = cache.read(request)
+        else:
+            # Exercise the cache API without relying on the outer pipeline lock.
+            request = music_request(
+                book, book.title, settings, seed_key=cache.ensure_seed_key()
+            )
+            start.wait(30)
+            asset = cache.generate(request, Backend())
+        results.put((request.key, request.seed, asset.digest))
+    except Exception as exc:
+        results.put(repr(exc))
+        raise
+
+
+@pytest.mark.parametrize("through_pipeline", [False, True])
+def test_parallel_cache_misses_generate_only_once(tmp_path, through_pipeline):
+    ctx = multiprocessing.get_context("spawn")
+    start = ctx.Barrier(2)
+    entered, release = ctx.Event(), ctx.Event()
+    results = ctx.Queue()
+    source = _book(tmp_path, "# Deep Learning\n\nText.")
+    out = tmp_path / "out"
+    log = tmp_path / "calls.txt"
+    processes = [
+        ctx.Process(
+            target=_concurrent_music_worker,
+            args=(
+                source,
+                out,
+                start,
+                entered,
+                release,
+                log,
+                results,
+                index,
+                through_pipeline,
+            ),
+        )
+        for index in range(2)
+    ]
+    try:
+        for process in processes:
+            process.start()
+        assert entered.wait(30)
+        # Give the other process an opportunity to attempt the same lock.
+        time.sleep(0.25)
+        release.set()
+        first, second = results.get(timeout=30), results.get(timeout=30)
+        assert isinstance(first, tuple) and first == second
+        assert len(log.read_text(encoding="ascii").splitlines()) == 1
+        key, seed, digest = first
+        cache = MusicCache(out, [])
+        book = parse_structured_markdown(source.read_text(encoding="utf-8"))
+        request = music_request(
+            book,
+            book.title,
+            StudioMusic("auto", backend="google", google_project="my-project"),
+            seed_key=cache.read_seed_key(),
+        )
+        assert (request.key, request.seed) == (key, seed)
+        assert cache.read(request).digest == digest
+        for process in processes:
+            process.join(30)
+            assert process.exitcode == 0
+    finally:
+        release.set()
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+            if process.pid is not None:
+                process.join(5)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "01_a.wav",
+        ".md2audio-manifest.json",
+        MUSIC_CACHE_NAME,
+        ".md2audio-speech-cache",
+        f"{MUSIC_CACHE_NAME}/{SEED_KEY_NAME}",
+        f"{MUSIC_CACHE_NAME}/{LOCK_NAME}",
+    ],
+)
+def test_invalid_output_target_rejected_before_music(
+    tmp_path, fake_backends, dry_run, target
+):
+    speech, local, google = fake_backends
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    if target in {MUSIC_CACHE_NAME, ".md2audio-speech-cache"}:
+        out.mkdir()
+        (out / target).write_text("not a directory")
+    else:
+        (out / target).mkdir(parents=True)
+    before = _snapshot(out)
+    with pytest.raises(ValueError, match="Datei|Cache"):
+        pipeline.generate_audiobook(
+            source,
+            out,
+            mode="studio",
+            resume=True,
+            dry_run=dry_run,
+            studio_music=StudioMusic(
+                "auto", backend="google", google_project="my-project"
+            ),
+        )
+    assert not speech.calls and not local.calls and not google.calls
+    assert before == _snapshot(out)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_parent_file_rejected_before_music(tmp_path, fake_backends, dry_run):
+    speech, local, google = fake_backends
+    source = _book(tmp_path)
+    out = tmp_path / "not_dir"
+    out.write_text("existing")
+    with pytest.raises(ValueError, match="kein Verzeichnis"):
+        pipeline.generate_audiobook(
+            source,
+            out / "nested",
+            mode="studio",
+            dry_run=dry_run,
+            studio_music=StudioMusic("auto"),
+        )
+    assert not speech.calls and not local.calls and not google.calls
+
+
+def test_local_parameter_changes_are_fingerprinted_and_forwarded(monkeypatch):
+    monkeypatch.setattr(music_local.shutil, "which", lambda _: "/stable-audio")
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        Path(command[command.index("--output") + 1]).write_bytes(_wav())
+
+    monkeypatch.setattr(music_local.subprocess, "run", run)
+    original = _request()
+    modified = replace(
+        original,
+        parameters=replace(
+            original.parameters,
+            model="medium",
+            steps=9,
+            cfg_scale=1.5,
+            duration_seconds=35,
+            chunked_decode=False,
+        ),
+    )
+    assert modified.key != original.key
+    StableAudioBackend().generate(modified)
+    command = calls[0]
+    for flag, value in [
+        ("--model", "medium"),
+        ("--steps", "9"),
+        ("--cfg-scale", "1.5"),
+        ("--duration", "35"),
+    ]:
+        assert command[command.index(flag) + 1] == value
+    assert "--no-chunked-decode" in command
+    assert "--chunked-decode" not in command
+
+
+def test_google_parameter_changes_are_fingerprinted_and_forwarded(cloud):
+    _, calls = cloud
+    original = _request(backend="google", google_project="my-project")
+    modified = replace(
+        original,
+        parameters=replace(
+            original.parameters, model="test-model", negative_prompt="speech"
+        ),
+    )
+    assert modified.key != original.key
+    LyriaBackend().generate(modified)
+    url, options = calls[0]
+    assert url.endswith("/models/test-model:predict")
+    assert options["json"] == {
+        "instances": [
+            {
+                "prompt": modified.prompt,
+                "seed": modified.seed,
+                "negative_prompt": "speech",
+            }
+        ]
+    }
+
+
+def test_distinct_books_receive_distinct_seeds_with_same_style(
+    tmp_path, fake_backends, capsys
+):
+    _, _, google = fake_backends
+    out = tmp_path / "out"
+    config = StudioMusic(
+        "auto", backend="google", google_project="my-project", style="ambient"
+    )
+    source = _book(tmp_path, "# Same title\n\n## Same heading\n\nFirst book.")
+    args = {"mode": "studio", "studio_music": config, "resume": True}
+    pipeline.generate_audiobook(source, out, **args)
+    first = google.calls[0]
+    source.write_text(
+        "# Same title\n\n## Same heading\n\nSecond book.", encoding="utf-8"
+    )
+    pipeline.generate_audiobook(source, out, **args)
+    second = google.calls[1]
+    assert first.prompt == second.prompt
+    assert first.book_id != second.book_id and first.key != second.key
+    assert first.seed != second.seed
+    assert len(list((out / MUSIC_CACHE_NAME).glob("*.wav"))) == 2
+    before = _snapshot(out)
+    pipeline.generate_audiobook(source, out, **args, dry_run=True)
+    assert "Musikcache: Hit" in capsys.readouterr().out
+    assert before == _snapshot(out)
+    pipeline.generate_audiobook(source, out, **args)
+    assert len(google.calls) == 2
+    # Returning to the original content finds its old motif with the same seed.
+    source.write_text(
+        "# Same title\n\n## Same heading\n\nFirst book.", encoding="utf-8"
+    )
+    pipeline.generate_audiobook(source, out, **args)
+    assert len(google.calls) == 2
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("suffix", [".wav", ".sha256"])
+def test_invalid_music_cache_target_rejected_before_billing(
+    tmp_path, fake_backends, dry_run, suffix
+):
+    speech, local, google = fake_backends
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    cache = MusicCache(out, [source])
+    settings = StudioMusic("auto", backend="google", google_project="my-project")
+    book = parse_structured_markdown(source.read_text(encoding="utf-8"))
+    request = music_request(
+        book, book.title, settings, seed_key=cache.ensure_seed_key()
+    )
+    (cache.directory / f"{request.key}{suffix}").mkdir()
+    before = _snapshot(out)
+    with pytest.raises(ValueError, match="Musik-Cache"):
+        pipeline.generate_audiobook(
+            source, out, studio_music=settings, mode="studio", dry_run=dry_run
+        )
+    assert before == _snapshot(out)
+    assert not speech.calls and not google.calls and not local.calls
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_invalid_speech_cache_target_rejected_before_music(
+    tmp_path, fake_backends, dry_run
+):
+    speech, _, google = fake_backends
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    settings = StudioMusic("auto", backend="google", google_project="my-project")
+    args = {"mode": "studio", "studio_music": settings, "resume": True}
+    pipeline.generate_audiobook(source, out, **args)
+    speech.calls.clear()
+    target = next((out / ".md2audio-speech-cache").glob("*.wav"))
+    target.unlink()
+    target.mkdir()
+    for checksum in (out / MUSIC_CACHE_NAME).glob("*.sha256"):
+        checksum.unlink()
+    before = _snapshot(out)
+    with pytest.raises(ValueError, match="Sprach-Cache"):
+        pipeline.generate_audiobook(source, out, **args, dry_run=dry_run)
+    assert before == _snapshot(out)
+    assert len(google.calls) == 1 and not speech.calls

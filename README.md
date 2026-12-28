@@ -311,9 +311,12 @@ Buchtitel und Kapitelüberschriften wählt einen allgemeinen Musikstil
 (elektronisch, atmosphärisch, Klavier oder Orchester, sonst neutrales Ambient).
 `music_style` bzw. `--music-style` überschreibt die Auswahl. Englische
 Stilbeschreibungen ohne Künstlernamen oder Referenzen auf existierende
-Musikstücke sind empfohlen. Generierung und Seed sind separat vom Rendering;
-ein Seed garantiert keine bitgenaue Reproduzierbarkeit über Modell- bzw.
-Hardwareversionen hinweg.
+Musikstücke sind empfohlen. Generierung und Seed sind separat vom Rendering. Der Seed ist
+buchbezogen: Auch unterschiedliche lesbare Dokumente mit identischem Titel,
+identischen Überschriften und identischem Stil-Prompt erhalten unabhängig
+abgeleitete Seeds. Ein Seed garantiert weder bitgenaue Reproduzierbarkeit
+über Modell- bzw. Hardwareversionen hinweg noch mathematisch garantierte
+Eindeutigkeit im begrenzten Seed-Wertebereich.
 
 #### Lokal: Stable Audio 3 Small-Music
 
@@ -403,8 +406,14 @@ uv run --locked --extra google md2audio examples/bericht.md --backend google --m
   als Schätzungen ohne Steuern.
 - Nur der abgeleitete englische Musik-Prompt (bzw. der manuell angegebene
   Musikstil), Negativ-Prompt und Seed werden übertragen. Buchtitel und
-  Kapitelüberschriften werden nicht im Klartext übermittelt; ein manuell
-  angegebener Stil sollte keine vertraulichen Daten enthalten.
+  Kapitelüberschriften und der Buchtext werden nicht im Klartext übermittelt.
+  Der Seed wird aus einem lokalen Fingerprint des lesbaren Buchinhalts per
+  HMAC-SHA-256 mit einem zufällig erzeugten, lokal gespeicherten 256-Bit-Schlüssel
+  abgeleitet und auf 31 Bit begrenzt. Ohne diesen Schlüssel kann der Seed nicht
+  durch einfaches Hashen möglicher Buchtitel überprüft werden. Identische Seeds
+  innerhalb desselben Caches können weiterhin korrelierbar sein; dies ist keine
+  vollständige Anonymisierung. Ein manuell angegebener Stil sollte keine
+  vertraulichen Daten enthalten.
   Die Musik-API verwendet den globalen Endpunkt; keine garantierte
   EU-Datenresidenz. Der bestehende TTS-Endpunkt ist davon unabhängig.
 - [Google Cloud-Nutzungsbedingungen](https://cloud.google.com/terms)
@@ -416,12 +425,25 @@ uv run --locked --extra google md2audio examples/bericht.md --backend google --m
 
 Automatisch erzeugte Motive (PCM-WAV und SHA-256-Prüfsumme) liegen in
 `.md2audio-music-cache/` im Ausgabeordner. Der versionierte Schlüssel
-berücksichtigt normalisierten Buchtitel und Überschriften (als Hash), den
-effektiven Prompt, Backend, Modell, Seed und Generierungsparameter.
+berücksichtigt einen lokalen Fingerprint des lesbaren Buchinhalts
+(einschließlich Titel und Kapitelüberschriften), den effektiven Prompt,
+Backend, Modell, Seed und Generierungsparameter. Der private Seed-Schlüssel
+liegt als `seed.key` im gleichen Cache-Verzeichnis. Er wird beim ersten
+echten Lauf erzeugt, bei intaktem Cache wiederverwendet und niemals an ein
+Backend übertragen. Cache-Verzeichnis und Schlüssel nicht veröffentlichen
+oder während eines aktiven Laufs löschen. Wird der Schlüssel gelöscht oder
+beschädigt, wird er beim nächsten echten Lauf erneuert; alte Cache-Einträge
+werden dadurch nicht mehr verwendet. Frühere Cache-Einträge aus der
+Implementierung ohne privaten Schlüssel werden einmalig nicht wiederverwendet.
 Der Musikcache wird auch bei `--no-resume` oder Python-Aufrufen mit
 `resume=None` gelesen und geschrieben. Änderungen an Fades, Pausen,
-TTS-Stimme oder Audioformat erfordern keine neue Musik. Cache-Einträge
-werden geprüft; fehlende oder beschädigte Motive werden neu generiert.
+TTS-Stimme oder Audioformat erfordern keine neue Musik. Eine Änderung am
+lesbaren Buchtext dagegen ergibt bewusst eine neue Buchidentität und somit
+ein neues Motiv. Cache-Einträge werden vor dem Dekodieren anhand ihrer
+Prüfsumme verifiziert; ungültige, stumme oder deutlich zu kurze Motive
+(unter 90 % der nominalen Dauer, bei 30 Sekunden also unter 27 Sekunden)
+werden nicht übernommen. Fehlende oder beschädigte Motive werden neu
+generiert. Die Prüfung eigener Musikdateien bleibt davon unabhängig.
 Nur der erste und letzte Track erhalten Musik; bei `--resume` wird
 unveränderte Sprache aus dem Sprachcache weiterverwendet.
 
@@ -429,7 +451,15 @@ Der Dry-run zeigt Cache-Status, Anzahl ausstehender Musikgenerierungen
 (0 oder 1) und geschätzte Musikkosten getrennt von TTS an, ohne Modell,
 ADC oder API zu verwenden und ohne Dateien zu schreiben. Bei einem
 Cache-Miss ist der spätere Musik-Hash noch unbekannt; Randtracks werden
-bei der TTS-Schätzung konservativ geplant.
+bei der TTS-Schätzung konservativ geplant. Der Dry-run erzeugt weder einen
+Seed-Schlüssel noch eine Lock-Datei; bei parallel laufender Generierung
+kann die Schätzung daher zwischenzeitlich veralten.
+Parallele echte `auto`-Läufe im selben Ausgabeordner werden über einen
+prozessübergreifenden Dateilock serialisiert (einschließlich Rendering und
+Manifest). Ein wartender Lauf prüft den Cache erneut und startet bei einem
+Hit keine zweite Musikgenerierung. Andere Modi sollten nicht gleichzeitig
+in denselben Ordner schreiben. Erkennbare Eingabe-/Ausgabekollisionen und
+ungültige Datei- bzw. Verzeichnisziele werden vor der Musikgenerierung geprüft.
 Fehlende Backends, ungültiges Audio und API-Fehler führen zum Abbruch mit
 einem verständlichen Hinweis. Kein automatischer Cloud-Fallback, keine
 automatischen kostenpflichtigen Wiederholungsversuche.

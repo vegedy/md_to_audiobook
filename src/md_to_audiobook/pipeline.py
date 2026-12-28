@@ -1,9 +1,11 @@
 """Generate and export the chapters of one Markdown document in order."""
 
 import re
+import shutil
 import subprocess
 import tempfile
-from dataclasses import asdict
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -16,25 +18,22 @@ from md_to_audiobook.direction import (
     PLAN_VERSION,
     Mode,
     StudioPauses,
+    TrackPlan,
     build_studio_plans,
     outro_text,
 )
 from md_to_audiobook.google import GoogleSynthesizer
 from md_to_audiobook.manifest import MANIFEST_NAME, Manifest, file_digest, fingerprint
-from md_to_audiobook.markdown import parse_structured_markdown
+from md_to_audiobook.markdown import StructuredBook, parse_structured_markdown
 from md_to_audiobook.music import (
     DEFAULT_STUDIO_MUSIC,
-    GOOGLE_MUSIC_PRICE_USD,
     MUSIC_RENDER_VERSION,
-    MusicBackend,
+    MusicAsset,
     StudioMusic,
     load_music,
-    music_license,
-    music_request,
 )
 from md_to_audiobook.music_cache import MusicCache
-from md_to_audiobook.music_google import LyriaBackend
-from md_to_audiobook.music_local import StableAudioBackend
+from md_to_audiobook.music_preparation import prepare_music
 from md_to_audiobook.rendering import render_track
 from md_to_audiobook.speech_cache import SPEECH_CACHE_NAME, SpeechCache
 from md_to_audiobook.synthesis import (
@@ -97,40 +96,25 @@ def _export_chapter(
         temporary_path.replace(path)
 
 
-def generate_audiobook(
-    md_path: Path,
-    out_dir: Path,
-    *,
-    output_format: AudioFormat = "wav",
-    author: str = DEFAULT_AUTHOR,
-    speaker_wav: Path | None = None,
-    device: Device = "auto",
-    language: str = "de",
-    resume: bool | None = None,
-    max_chars: int = MAX_CHARS,
-    backend: Literal["xtts", "google"] = "xtts",
-    voice: str | None = None,
-    endpoint: str | None = None,
-    dry_run: bool = False,
-    mode: Mode = "plain",
-    studio_pauses: StudioPauses = DEFAULT_STUDIO_PAUSES,
-    studio_music: StudioMusic = DEFAULT_STUDIO_MUSIC,
-) -> list[Path]:
-    """Return exported paths in order.
+@dataclass(frozen=True)
+class _Synthesis:
+    backend: str
+    synthesizer: SynthesisBackend
+    language: str
+    settings: dict
+    price_per_million: int
 
-    resume=None disables speech caching and the manifest; False records a fresh
-    manifest, and True reuses verified chapters from an existing manifest.
-    Auto music is cached independently of resume.
-    dry_run reports pending synthesis and music, returning planned paths without writing files.
-    """
-    if mode not in ("plain", "studio"):
-        raise ValueError(f"Unbekannter Modus: {mode}")
-    if not isinstance(studio_pauses, StudioPauses):
-        raise TypeError("studio_pauses muss eine StudioPauses-Instanz sein")
-    if not isinstance(studio_music, StudioMusic):
-        raise TypeError("studio_music muss eine StudioMusic-Instanz sein")
-    if output_format not in ("wav", "mp3"):
-        raise ValueError(f"Unbekanntes Ausgabeformat: {output_format}")
+
+def _prepare_synthesis(
+    *,
+    backend: str,
+    speaker_wav: Path | None,
+    device: Device,
+    language: str,
+    max_chars: int,
+    voice: str | None,
+    endpoint: str | None,
+) -> _Synthesis:
     synthesizer: SynthesisBackend
     price_per_million = 0
     if backend == "xtts":
@@ -165,19 +149,23 @@ def generate_audiobook(
         }
     else:
         raise ValueError("Unbekanntes Backend (xtts oder google).")
-    music_path = (
-        studio_music.file if mode == "studio" and studio_music.mode == "file" else None
+    return _Synthesis(
+        backend, synthesizer, language, synthesis_settings, price_per_million
     )
-    music = load_music(music_path) if music_path is not None else None
-    book = parse_structured_markdown(md_path.read_text(encoding="utf-8"))
-    if not book.chapters:
-        if dry_run:
-            _report_dry_run(0, 0, backend, price_per_million)
-        return []
 
-    input_paths = [
-        path for path in (md_path, speaker_wav, music_path) if path is not None
-    ]
+
+def _validate_output_paths(
+    out_dir: Path,
+    paths: list[Path],
+    input_paths: list[Path],
+    *,
+    resume: bool | None,
+    mode: Mode,
+) -> None:
+    """Detect invalid targets and input collisions without writing any files."""
+    for directory in (out_dir, *out_dir.parents):
+        if (directory.exists() or directory.is_symlink()) and not directory.is_dir():
+            raise ValueError(f"Ausgabeziel ist kein Verzeichnis: {directory}")
     inputs = {path.resolve() for path in input_paths}
     if mode == "studio" and resume is not None:
         cache_dir = out_dir / SPEECH_CACHE_NAME
@@ -190,14 +178,76 @@ def generate_audiobook(
             for path in input_paths
         ):
             raise ValueError("Eingabedatei liegt im reservierten Sprach-Cache.")
-    if resume is not None and (out_dir / MANIFEST_NAME).resolve() in inputs:
-        raise ValueError("Manifest würde eine Eingabedatei überschreiben.")
-    for track, chapter in enumerate(book.chapters, start=1):
-        destination = out_dir / f"{track:02d}_{slugify(chapter.title)}.{output_format}"
-        if destination.resolve() in inputs:
-            raise ValueError(
-                f"Ausgabedatei würde eine Eingabe überschreiben: {destination}"
-            )
+    for path, label in [(path, "Ausgabedatei") for path in paths] + (
+        [(out_dir / MANIFEST_NAME, "Manifest")] if resume is not None else []
+    ):
+        if path.resolve() in inputs:
+            raise ValueError(f"{label} würde eine Eingabedatei überschreiben: {path}")
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"{label} ist keine reguläre Datei: {path}")
+
+
+def generate_audiobook(
+    md_path: Path,
+    out_dir: Path,
+    *,
+    output_format: AudioFormat = "wav",
+    author: str = DEFAULT_AUTHOR,
+    speaker_wav: Path | None = None,
+    device: Device = "auto",
+    language: str = "de",
+    resume: bool | None = None,
+    max_chars: int = MAX_CHARS,
+    backend: Literal["xtts", "google"] = "xtts",
+    voice: str | None = None,
+    endpoint: str | None = None,
+    dry_run: bool = False,
+    mode: Mode = "plain",
+    studio_pauses: StudioPauses = DEFAULT_STUDIO_PAUSES,
+    studio_music: StudioMusic = DEFAULT_STUDIO_MUSIC,
+) -> list[Path]:
+    """Return exported paths in order.
+
+    resume=None disables speech caching and the manifest; False records a fresh
+    manifest, and True reuses verified chapters from an existing manifest.
+    Auto music is cached independently of resume.
+    dry_run reports pending synthesis and music, returning planned paths without writing files.
+    """
+    if mode not in ("plain", "studio"):
+        raise ValueError(f"Unbekannter Modus: {mode}")
+    if not isinstance(studio_pauses, StudioPauses):
+        raise TypeError("studio_pauses muss eine StudioPauses-Instanz sein")
+    if not isinstance(studio_music, StudioMusic):
+        raise TypeError("studio_music muss eine StudioMusic-Instanz sein")
+    if output_format not in ("wav", "mp3"):
+        raise ValueError(f"Unbekanntes Ausgabeformat: {output_format}")
+    synthesis = _prepare_synthesis(
+        backend=backend,
+        speaker_wav=speaker_wav,
+        device=device,
+        language=language,
+        max_chars=max_chars,
+        voice=voice,
+        endpoint=endpoint,
+    )
+    music_path = (
+        studio_music.file if mode == "studio" and studio_music.mode == "file" else None
+    )
+    music = load_music(music_path) if music_path is not None else None
+    book = parse_structured_markdown(md_path.read_text(encoding="utf-8"))
+    if not book.chapters:
+        if dry_run:
+            _report_dry_run(0, 0, backend, synthesis.price_per_million)
+        return []
+
+    input_paths = [
+        path for path in (md_path, speaker_wav, music_path) if path is not None
+    ]
+    paths = [
+        out_dir / f"{track:02d}_{slugify(chapter.title)}.{output_format}"
+        for track, chapter in enumerate(book.chapters, start=1)
+    ]
+    _validate_output_paths(out_dir, paths, input_paths, resume=resume, mode=mode)
 
     album = book.title or md_path.stem
     studio_plans = (
@@ -205,63 +255,120 @@ def generate_audiobook(
             book,
             fallback_title=album,
             author=author,
-            language=language,
+            language=synthesis.language,
             pauses=studio_pauses,
         )
         if mode == "studio"
         else ()
     )
     use_manifest = resume is not None and (not dry_run or resume)
-    speaker_hash = file_digest(speaker_wav) if use_manifest and speaker_wav else None
+    speaker_hash = (
+        file_digest(speaker_wav) if resume is not None and speaker_wav else None
+    )
     auto_music = mode == "studio" and studio_music.mode == "auto"
-    if auto_music:
-        # Validate input/output collisions before any potentially billable call.
-        if out_dir.exists() and not out_dir.is_dir():
-            raise ValueError(f"Ausgabeziel ist kein Verzeichnis: {out_dir}")
-        music_cache = MusicCache(out_dir, input_paths)
-        request = music_request(book, album, studio_music)
-        music = music_cache.read(request)
-        print(f"Musikbackend: {request.model}")
-        print(f"Musikcache: {'Hit' if music is not None else 'Miss'}")
-        print(f"Musikgenerierungen: {int(music is None)}")
-        price = (
-            GOOGLE_MUSIC_PRICE_USD
-            if request.backend == "google" and music is None
-            else 0
-        )
-        print(f"Geschätzte Musikkosten: {price:.2f} USD (ohne Steuern)")
-        if not dry_run and music is None:
-            music_backend: MusicBackend = (
-                LyriaBackend() if request.backend == "google" else StableAudioBackend()
-            )
-            music = music_cache.generate(request, music_backend)
-        if music is not None and not dry_run:
-            print(f"Lizenzhinweis: {music_license(request.backend)}")
-    if not dry_run:
-        out_dir.mkdir(parents=True, exist_ok=True)
-    pause = AudioSegment.silent(duration=INTRO_OUTRO_PAUSE)
-    paths = []
-    manifest = Manifest(out_dir, resume=resume) if use_manifest else None
-    characters = requests = 0
-    cache = (
+    speech_cache = (
         SpeechCache(
             out_dir,
-            synthesizer,
-            {**synthesis_settings, "speaker": speaker_hash},
+            synthesis.synthesizer,
+            {**synthesis.settings, "speaker": speaker_hash},
             resume=resume,
         )
         if mode == "studio" and resume is not None
         else None
     )
-    for track, chapter in enumerate(book.chapters, start=1):
+    music_cache = MusicCache(out_dir, input_paths) if auto_music else None
+    if (
+        auto_music
+        and not dry_run
+        and output_format == "mp3"
+        and shutil.which("ffmpeg") is None
+    ):
+        raise ValueError("FFmpeg wird für MP3 benötigt (im PATH).")
+    # Hold the same lock through rendering/manifest publication for concurrent
+    # auto runs. Dry-runs must not create even a lock file.
+    with (
+        music_cache.locked()
+        if music_cache is not None and not dry_run
+        else nullcontext()
+    ):
+        manifest = None
+        if music_cache is not None:
+            _validate_output_paths(
+                out_dir, paths, input_paths, resume=resume, mode=mode
+            )
+            if speech_cache is not None:
+                speech_cache.validate_targets(
+                    text for plan in studio_plans for text in plan.speech_texts
+                )
+            if not dry_run:
+                # Probe actual parent-directory writability before purchasing audio.
+                with tempfile.TemporaryDirectory(
+                    prefix=".md-to-audiobook-", dir=out_dir
+                ):
+                    pass
+            if use_manifest and resume:
+                manifest = Manifest(out_dir, resume=True)
+            music = prepare_music(
+                music_cache, book, album, studio_music, dry_run=dry_run
+            )
+        if not dry_run:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        if manifest is None and use_manifest:
+            manifest = Manifest(out_dir, resume=resume)
+        _render_chapters(
+            book,
+            paths,
+            md_path=md_path,
+            album=album,
+            author=author,
+            output_format=output_format,
+            synthesis=synthesis,
+            speaker_hash=speaker_hash,
+            studio_plans=studio_plans,
+            studio_music=studio_music,
+            music=music,
+            auto_music=auto_music,
+            dry_run=dry_run,
+            resume=resume,
+            manifest=manifest,
+            cache=speech_cache,
+        )
+    return paths
+
+
+def _render_chapters(
+    book: StructuredBook,
+    paths: list[Path],
+    *,
+    md_path: Path,
+    album: str,
+    author: str,
+    output_format: AudioFormat,
+    synthesis: _Synthesis,
+    speaker_hash: str | None,
+    studio_plans: tuple[TrackPlan, ...],
+    studio_music: StudioMusic,
+    music: MusicAsset | None,
+    auto_music: bool,
+    dry_run: bool,
+    resume: bool | None,
+    manifest: Manifest | None,
+    cache: SpeechCache | None,
+) -> None:
+    """Plan/resume or synthesize and export the chapter sequence."""
+    pause = AudioSegment.silent(duration=INTRO_OUTRO_PAUSE)
+    characters = requests = 0
+    synthesizer = synthesis.synthesizer
+    for track, (chapter, path) in enumerate(
+        zip(book.chapters, paths, strict=True), start=1
+    ):
         intro = book.title if track == 1 else None
         outro = None
         if track == len(book.chapters) and book.title:
-            outro = outro_text(book.title, author, language)
+            outro = outro_text(book.title, author, synthesis.language)
 
         plan = studio_plans[track - 1] if studio_plans else None
 
-        path = out_dir / f"{track:02d}_{slugify(chapter.title)}.{output_format}"
         # Do not add a mode or plan field for plain: preserve legacy fingerprints.
         key_data = {
             "source": str(md_path.resolve()),
@@ -274,7 +381,7 @@ def generate_audiobook(
             "track": track,
             "format": output_format,
             "speaker": speaker_hash,
-            **synthesis_settings,
+            **synthesis.settings,
         }
         if plan is not None:
             key_data.update(mode="studio", plan_version=PLAN_VERSION, plan=asdict(plan))
@@ -295,7 +402,6 @@ def generate_audiobook(
             auto_music and music is None and track in (1, len(book.chapters))
         )
         if manifest and resume and not unknown_music and manifest.matches(path, key):
-            paths.append(path)
             continue
 
         if dry_run:
@@ -311,7 +417,6 @@ def generate_audiobook(
                     )
                     characters += sum(map(len, chunks))
                     requests += len(chunks)
-            paths.append(path)
             continue
 
         if plan is not None:
@@ -343,11 +448,11 @@ def generate_audiobook(
         )
         if manifest:
             manifest.record(path, key)
-        paths.append(path)
 
     if dry_run:
-        _report_dry_run(characters, requests, backend, price_per_million)
-    return paths
+        _report_dry_run(
+            characters, requests, synthesis.backend, synthesis.price_per_million
+        )
 
 
 def _report_dry_run(characters: int, requests: int, backend: str, price: int) -> None:
