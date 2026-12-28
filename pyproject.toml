@@ -17,6 +17,7 @@ dependencies = [
     "mutagen",
     "pydub",
     "pysbd",
+    "tzdata",
 ]
 
 [project.scripts]

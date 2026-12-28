@@ -168,6 +168,7 @@ def test_cli_passes_settings_to_pipeline(inputs, monkeypatch, tmp_path):
                 "backend": "xtts",
                 "voice": None,
                 "endpoint": None,
+                "monthly_character_limit": None,
                 "dry_run": False,
                 "mode": "plain",
                 "studio_pauses": StudioPauses(),
@@ -224,6 +225,9 @@ def test_output_file_fails_before_pipeline(inputs, monkeypatch, capsys):
 def test_google_dry_run_does_not_import_sdk_or_write(tmp_path, monkeypatch, capsys):
     import builtins
 
+    from md_to_audiobook.usage import UsageLedger
+
+    UsageLedger().initialize()
     source = tmp_path / "source.md"
     source.write_text("Test.", encoding="utf-8")
     out = tmp_path / "not-created"
@@ -389,3 +393,68 @@ def test_invalid_auto_music_configuration(tmp_path, config):
     path.write_text(config, encoding="utf-8")
     with pytest.raises((TypeError, ValueError)):
         cli.read_config(path)
+
+
+@pytest.mark.parametrize("value", ["-1", "true", "1.5", '"100"'])
+def test_invalid_monthly_limit_in_toml(tmp_path, value):
+    config = tmp_path / "config.toml"
+    config.write_text(f"monthly_character_limit = {value}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Ganzzahl"):
+        cli.read_config(config)
+
+
+def test_monthly_limit_toml_and_cli_precedence(tmp_path):
+    source = tmp_path / "source.md"
+    source.write_text("Test.", encoding="utf-8")
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'input = "source.md"\nbackend = "google"\nmonthly_character_limit = 42\n',
+        encoding="utf-8",
+    )
+    args = ["--config", str(config)]
+    assert cli.resolve_settings(args)["monthly_character_limit"] == 42
+    assert (
+        cli.resolve_settings([*args, "--monthly-character-limit", "0"])[
+            "monthly_character_limit"
+        ]
+        == 0
+    )
+    assert (
+        cli.resolve_settings([str(source), "--backend", "google"])[
+            "monthly_character_limit"
+        ]
+        == 950_000
+    )
+    with pytest.raises(ValueError, match="Ganzzahl"):
+        cli.resolve_settings([*args, "--monthly-character-limit", "-1"])
+
+
+def test_monthly_limit_rejected_for_xtts(inputs):
+    source, speaker = inputs
+    with pytest.raises(ValueError, match="nur für Google"):
+        cli.resolve_settings(
+            [str(source), "--speaker", str(speaker), "--monthly-character-limit", "10"]
+        )
+
+
+def test_configure_usage_and_dry_run_of_missing_database(tmp_path, usage_path, capsys):
+    from md_to_audiobook.usage import UsageLedger, voice_quota
+
+    source = tmp_path / "source.md"
+    source.write_text("Test.", encoding="utf-8")
+    args = [str(source), "--backend", "google", "--dry-run"]
+    assert cli.main(args) == 1
+    assert "Restkontingent: unbekannt" in capsys.readouterr().err
+    assert not usage_path.parent.exists()
+    assert cli.main(["--configure-usage", "--dry-run"]) == 1
+    assert not usage_path.parent.exists()
+    assert cli.main(["--configure-usage", "--monthly-character-limit", "100"]) == 1
+    assert not usage_path.parent.exists()
+    assert cli.main(["--configure-usage"]) == 0
+    assert usage_path.is_file()
+    sku, default = voice_quota("de-DE-Chirp3-HD-Orus", None)
+    ledger = UsageLedger()
+    ledger.reserve(sku, default, 25)
+    assert cli.main(["--configure-usage", "--monthly-character-limit", "100"]) == 0
+    assert ledger.check(sku, 100, 0).used == 25
+    assert cli.main([*args, "--monthly-character-limit", "100"]) == 0

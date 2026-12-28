@@ -953,6 +953,9 @@ def test_python_speaker_validation_before_music(tmp_path, monkeypatch, speaker_d
 def test_google_tts_dependency_missing_before_music(tmp_path, monkeypatch):
     import sys
 
+    from md_to_audiobook.usage import UsageLedger
+
+    UsageLedger().initialize()
     source = _book(tmp_path)
     music = MockMusic()
     monkeypatch.setattr(music_preparation, "StableAudioBackend", lambda: music)

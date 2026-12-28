@@ -5,6 +5,7 @@ backend = "google"
 format = "mp3"
 language = "de-DE"
 voice = "de-DE-Chirp3-HD-Orus"
+monthly_character_limit = 950000
 endpoint = "eu-texttospeech.googleapis.com"
 author = "Beispielautor"
 resume = true

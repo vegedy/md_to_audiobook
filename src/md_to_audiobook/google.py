@@ -8,6 +8,7 @@ from pydub import AudioSegment
 
 from md_to_audiobook.synthesis import combine_chunks
 from md_to_audiobook.text import normalized_sentences
+from md_to_audiobook.usage import UsageError, UsageLedger, UsageStatus, voice_quota
 
 MAX_BYTES = 5000
 DEFAULT_ENDPOINT = "texttospeech.googleapis.com"
@@ -95,6 +96,23 @@ def _google_sdk():
     return texttospeech, api_errors, auth_errors
 
 
+def _transport_without_retries(**kwargs):
+    # GAPIC retry=None alone does not disable gRPC's transparent retries.
+    # Preserve the SDK's ADC, endpoint and channel configuration.
+    from google.cloud.texttospeech_v1.services.text_to_speech.transports import (
+        TextToSpeechGrpcTransport,
+    )
+
+    def channel(host, *, options, **channel_kwargs):
+        return TextToSpeechGrpcTransport.create_channel(
+            host,
+            options=[*options, ("grpc.enable_retries", 0)],
+            **channel_kwargs,
+        )
+
+    return TextToSpeechGrpcTransport(channel=channel, **kwargs)
+
+
 class GoogleSynthesizer:
     def __init__(
         self,
@@ -102,11 +120,21 @@ class GoogleSynthesizer:
         language: str = "de",
         voice: str | None = None,
         endpoint: str | None = None,
+        monthly_character_limit: int | None = None,
     ) -> None:
         self.language, self.voice, self.endpoint = google_settings(
             language, voice, endpoint
         )
+        self.sku, self.monthly_character_limit = voice_quota(
+            self.voice, monthly_character_limit
+        )
+        self.usage = UsageLedger()
         self._client = None
+
+    def check_usage(self, characters: int, *, dry_run: bool = False) -> UsageStatus:
+        return self.usage.check(
+            self.sku, self.monthly_character_limit, characters, dry_run=dry_run
+        )
 
     @property
     def price_per_million(self) -> int:
@@ -129,19 +157,22 @@ class GoogleSynthesizer:
     def _ensure_client(self, texttospeech):
         if self._client is None:
             self._client = texttospeech.TextToSpeechClient(
-                client_options={"api_endpoint": self.endpoint}
+                client_options={"api_endpoint": self.endpoint},
+                transport=_transport_without_retries,
             )
 
     def chunks(self, text: str) -> list[str]:
         return google_chunks(text, language=self.language)
 
     def synthesize(self, text: str) -> AudioSegment:
-        return combine_chunks(
-            self.synthesize_chunk(chunk) for chunk in self.chunks(text)
-        )
+        chunks = self.chunks(text)
+        if chunks:
+            self.check_usage(sum(map(len, chunks)))
+        return combine_chunks(self.synthesize_chunk(chunk) for chunk in chunks)
 
     def synthesize_chunk(self, chunk: str) -> AudioSegment:
         """Synthesize one already normalized API request, without adding a pause."""
+        self.check_usage(len(chunk))
         texttospeech, api_errors, auth_errors = _google_sdk()
         try:
             self._ensure_client(texttospeech)
@@ -152,6 +183,7 @@ class GoogleSynthesizer:
             }
             # Disable SDK retries; there are at most three attempts per chunk.
             for attempt in range(3):
+                self.usage.reserve(self.sku, self.monthly_character_limit, len(chunk))
                 try:
                     response = self._client.synthesize_speech(
                         request=request, retry=None, timeout=60
@@ -171,6 +203,8 @@ class GoogleSynthesizer:
             if not len(audio):
                 raise ValueError("empty audio")
             return audio
+        except UsageError:
+            raise
         except (auth_errors.GoogleAuthError, api_errors.Unauthenticated):
             raise RuntimeError(
                 "Google-Authentifizierung fehlgeschlagen. ADC einrichten "
