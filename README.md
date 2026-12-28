@@ -634,9 +634,12 @@ uv run --locked md2audio --configure-usage
 ```
 
 Dieser Aufruf benötigt weder das Google-SDK noch ADC und erzeugt keine
-Cloud-Kosten. Er initialisiert die lokale Verbrauchsdatenbank, ohne
-vorhandene Verbrauchsdaten zu löschen. Fehlt die Datenbank bei einem
-regulären Lauf, wird keine neue angelegt und keine Google-TTS-Anfrage gesendet:
+Cloud-Kosten. Er initialisiert die lokale Verbrauchsdatenbank atomar, ohne
+vorhandene Verbrauchsdaten zu löschen. Unter Linux muss das lokale
+Dateisystem für die Erstinitialisierung Hardlinks unterstützen.
+Nach einer fehlgeschlagenen Erstinitialisierung kann der Aufruf wiederholt
+werden. Fehlt die Datenbank bei einem regulären Lauf, wird keine neue
+angelegt und keine Google-TTS-Anfrage gesendet:
 Bei Datenverlust zuerst eine Sicherung wiederherstellen und nicht unbedacht
 neu initialisieren. Der Dry-run bleibt auch bei fehlender Datenbank
 schreib- und API-frei; er meldet das unbekannte Restkontingent als Fehler.

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 # Google uses shared SKUs for several voice families. A local bucket deliberately
@@ -111,45 +112,63 @@ class UsageLedger:
         """Create a new database only on explicit request; never reset an existing one."""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            # O_EXCL prevents two initializers from recreating the same counter.
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                with self._connection(read_only=True) as connection:
-                    connection.execute(
-                        "SELECT period, sku, character_limit, used_characters "
-                        "FROM monthly_usage LIMIT 0"
-                    )
-                    return
-            os.close(fd)
-            with self._connection(read_only=False, validate=False) as connection:
-                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            if not self.path.exists() and not self.path.is_symlink():
+                # Publish only a fully committed database, without replacing an
+                # existing file. Both operations stay on the same filesystem.
+                with TemporaryDirectory(
+                    prefix=".usage-", dir=self.path.parent
+                ) as directory:
+                    temporary = Path(directory) / self.path.name
+                    self._initialize_schema(temporary)
+                    try:
+                        if os.name == "nt":
+                            # Windows rename fails if the destination exists.
+                            os.rename(temporary, self.path)
+                        else:
+                            # POSIX rename would replace an existing database.
+                            os.link(temporary, self.path)
+                    except FileExistsError:
+                        pass  # Another initializer won; verify its database below.
+                    else:
+                        return
+            with self._connection(read_only=True) as connection:
                 connection.execute(
-                    """
-                    CREATE TABLE monthly_usage (
-                        period TEXT NOT NULL,
-                        sku TEXT NOT NULL,
-                        character_limit INTEGER NOT NULL
-                            CHECK (typeof(character_limit) = 'integer'
-                                   AND character_limit >= 0),
-                        used_characters INTEGER NOT NULL
-                            CHECK (typeof(used_characters) = 'integer'
-                                   AND used_characters >= 0),
-                        PRIMARY KEY (period, sku)
-                    )
-                    """
+                    "SELECT period, sku, character_limit, used_characters "
+                    "FROM monthly_usage LIMIT 0"
                 )
-                connection.commit()
         except (OSError, sqlite3.Error) as exc:
             raise UsageError(
                 "Google-TTS-Verbrauchsdatenbank konnte nicht initialisiert werden."
             ) from exc
 
+    def _initialize_schema(self, path: Path) -> None:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        with self._connection(read_only=False, validate=False, path=path) as connection:
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            connection.execute(
+                """
+                CREATE TABLE monthly_usage (
+                    period TEXT NOT NULL,
+                    sku TEXT NOT NULL,
+                    character_limit INTEGER NOT NULL
+                        CHECK (typeof(character_limit) = 'integer'
+                               AND character_limit >= 0),
+                    used_characters INTEGER NOT NULL
+                        CHECK (typeof(used_characters) = 'integer'
+                               AND used_characters >= 0),
+                    PRIMARY KEY (period, sku)
+                )
+                """
+            )
+            connection.commit()
+
     @contextmanager
     def _connection(
-        self, *, read_only: bool, validate: bool = True
+        self, *, read_only: bool, validate: bool = True, path: Path | None = None
     ) -> Iterator[sqlite3.Connection]:
-        if not self.path.is_file() or self.path.is_symlink():
+        path = self.path if path is None else path
+        if not path.is_file() or path.is_symlink():
             raise UsageError(
                 "Google-TTS-Verbrauchsdatenbank fehlt oder ist ungültig. "
                 "Sicherung wiederherstellen oder bewusst mit --configure-usage initialisieren."
@@ -157,7 +176,7 @@ class UsageLedger:
         # We use SQLite's default rollback journal, not WAL: a read-only
         # connection must not create WAL/SHM sidecars even on a dry-run.
         if validate:
-            with self.path.open("rb") as file:
+            with path.open("rb") as file:
                 file.seek(18)
                 if file.read(2) != b"\x01\x01":
                     raise UsageError(
@@ -165,7 +184,7 @@ class UsageLedger:
                     )
         mode = "ro" if read_only else "rw"
         connection = sqlite3.connect(
-            f"{self.path.resolve().as_uri()}?mode={mode}",
+            f"{path.resolve().as_uri()}?mode={mode}",
             uri=True,
             timeout=5,
             isolation_level=None,
@@ -179,7 +198,7 @@ class UsageLedger:
             if validate and (
                 connection.execute("PRAGMA user_version").fetchone()[0]
                 != SCHEMA_VERSION
-                or connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+                or connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
             ):
                 raise UsageError("Ungültige Google-TTS-Verbrauchsdatenbank.")
             yield connection

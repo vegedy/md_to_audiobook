@@ -1,8 +1,10 @@
 """Tests for the local accounting independent of any cloud SDK."""
 
+import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from datetime import UTC, datetime
 
 import pytest
@@ -209,3 +211,77 @@ def test_wrong_schema_fails_closed(ledger):
         connection.execute("DROP TABLE monthly_usage")
     with pytest.raises(UsageError, match="Keine Synthesefreigabe"):
         ledger.reserve(SKU, 10, 1)
+
+
+def test_index_corruption_fails_closed(ledger):
+    ledger.reserve(SKU, 10, 10)
+    with closing(sqlite3.connect(ledger.path)) as connection:
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+        index_page = connection.execute(
+            "SELECT rootpage FROM sqlite_master "
+            "WHERE type = 'index' AND tbl_name = 'monthly_usage'"
+        ).fetchone()[0]
+    data = bytearray(ledger.path.read_bytes())
+    start = (index_page - 1) * page_size
+    end = index_page * page_size
+    page = data[start:end]
+    assert page.count(b"2026-12") == 1
+    # Change only the primary-key index, not the table row.
+    data[start:end] = page.replace(b"2026-12", b"2026-11")
+    ledger.path.write_bytes(data)
+    with closing(sqlite3.connect(ledger.path)) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        assert connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+
+    for action in (
+        lambda: ledger.check(SKU, 10, 1, dry_run=True),
+        lambda: ledger.check(SKU, 10, 1),
+        lambda: ledger.reserve(SKU, 10, 1),
+    ):
+        with pytest.raises(UsageError, match="Keine Synthesefreigabe"):
+            action()
+    assert ledger.path.read_bytes() == data
+
+
+def test_failed_initialization_can_be_retried(usage_path, monkeypatch):
+    ledger = UsageLedger(usage_path, clock=lambda: NOW)
+    real_connect = sqlite3.connect
+
+    class CannotCommit(sqlite3.Connection):
+        def commit(self):
+            raise sqlite3.OperationalError("disk write failure")
+
+    def connect(*args, **kwargs):
+        return real_connect(*args, factory=CannotCommit, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect)
+        with pytest.raises(UsageError, match="initialisiert"):
+            ledger.initialize()
+    assert not usage_path.exists()
+    assert list(usage_path.parent.iterdir()) == []
+
+    ledger.initialize()
+    ledger.reserve(SKU, 10, 1)
+    assert ledger.check(SKU, 10, 0).used == 1
+
+
+def test_parallel_initialization_does_not_replace_winning_database(
+    usage_path, monkeypatch
+):
+    ledger = UsageLedger(usage_path, clock=lambda: NOW)
+    operation = "rename" if os.name == "nt" else "link"
+    publish = getattr(os, operation)
+
+    def concurrent_publish(source, destination):
+        # Simulate another initializer publishing and reserving before we publish.
+        with monkeypatch.context() as patch:
+            patch.setattr(os, operation, publish)
+            UsageLedger(usage_path, clock=lambda: NOW).initialize()
+            ledger.reserve(SKU, 10, 3)
+        publish(source, destination)  # Raises FileExistsError.
+
+    monkeypatch.setattr(os, operation, concurrent_publish)
+    ledger.initialize()
+    assert ledger.check(SKU, 10, 0).used == 3
+    assert list(usage_path.parent.iterdir()) == [usage_path]
