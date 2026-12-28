@@ -234,6 +234,34 @@ def test_google_single_request_adc_and_payload(cloud):
     assert options["timeout"] > 0
 
 
+def test_google_reads_a_single_wav_in_an_alternate_response_shape(cloud):
+    response, calls = cloud
+    audio = base64.b64encode(_wav()).decode()
+    response.payload = {"result": {"asset": audio}}
+    req = _request(backend="google", google_project="my-project")
+    assert LyriaBackend().generate(req) == _wav()
+    assert len(calls) == 1
+
+
+def test_google_repairs_the_observed_doubled_wav_header(cloud):
+    response, calls = cloud
+    data_size = 32 * 192000
+    with BytesIO() as file:
+        Sine(260, sample_rate=48000).to_audio_segment(duration=32000).set_channels(
+            2
+        ).export(file, format="wav")
+        original = file.getvalue()
+    malformed = bytearray(original)
+    struct.pack_into("<I", malformed, 4, 2 * data_size + 36)
+    struct.pack_into("<I", malformed, 40, 2 * data_size)
+    response.payload["predictions"][0]["audioContent"] = base64.b64encode(
+        malformed
+    ).decode()
+    req = _request(backend="google", google_project="my-project")
+    assert LyriaBackend().generate(req) == original
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("status", [301, 400, 401, 403, 429, 500, 503])
 def test_google_never_retries_status_errors(cloud, status):
     response, calls = cloud
