@@ -1,0 +1,22 @@
+# Relative Pfade beziehen sich auf diese TOML-Datei.
+input = "hoervergleich.md"
+output = "../audio_studio_google"
+backend = "google"
+format = "mp3"
+language = "de-DE"
+voice = "de-DE-Chirp3-HD-Orus"
+endpoint = "eu-texttospeech.googleapis.com"
+author = "Beispielautor"
+resume = true
+dry_run = true
+mode = "studio"
+
+[studio]
+music = "auto"
+music_backend = "google"
+# music_style = "minimal electronic ambient"
+fade_out_ms = 3000
+
+[studio.google]
+# Eigene Projekt-ID eintragen oder weglassen und GOOGLE_CLOUD_PROJECT setzen.
+project = "mein-google-cloud-projekt"

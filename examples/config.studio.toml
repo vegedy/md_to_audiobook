@@ -13,6 +13,10 @@ mode = "studio"
 music = "off"
 # music = "file"
 # music_file = "../musik.wav"
+# music = "auto"
+# music_backend = "local"
+# music_device = "auto"  # CPU (cuda optional)
+# music_style = "minimal electronic ambient"
 fade_out_ms = 3000
 
 [studio.pauses]
