@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 import multiprocessing
 import struct
 import subprocess
@@ -173,10 +174,12 @@ def test_local_errors_without_cloud_fallback(monkeypatch):
 def cloud(monkeypatch):
     import google.auth
     import google.auth.transport.requests
+    from requests import Response as HTTPResponse
 
     class Response:
         def __init__(self):
             self.status_code = 200
+            self.raw_json = None
             self.payload = {
                 "predictions": [
                     {
@@ -186,7 +189,13 @@ def cloud(monkeypatch):
                 ]
             }
 
-        def json(self):
+        def json(self, **kwargs):
+            if self.raw_json is not None:
+                # Exercise the actual requests JSON parser without a network call.
+                response = HTTPResponse()
+                response.encoding = "utf-8"
+                response._content = self.raw_json.encode("utf-8")
+                return response.json(**kwargs)
             if isinstance(self.payload, Exception):
                 raise self.payload
             return self.payload
@@ -350,6 +359,83 @@ def test_offline_lyria_repair_cli_never_overwrites(tmp_path, monkeypatch):
     assert source.read_bytes() == malformed
 
 
+@pytest.mark.parametrize("stage", ["write-error", "short-write", "publish-error"])
+def test_offline_lyria_repair_cleans_up_failed_publication(
+    tmp_path, monkeypatch, stage
+):
+    import sys
+
+    from md_to_audiobook.lyria_repair import main
+
+    source = tmp_path / "source.wav"
+    target = tmp_path / "target.wav"
+    malformed = _doubled_wav()
+    source.write_bytes(malformed)
+    monkeypatch.setattr(
+        sys, "argv", ["lyria_repair", str(source), str(target), "--confirm-complete"]
+    )
+    original_write = Path.write_bytes
+
+    def fail_write(path, data):
+        assert path.parent.parent == tmp_path and path != target
+        assert not target.exists()
+        written = original_write(path, data[:100])
+        if stage == "write-error":
+            raise OSError("simulated full disk")
+        return written
+
+    def fail_publish(path, temporary):
+        assert path == target and not path.exists()
+        assert temporary.read_bytes() == _lyria_wav()
+        raise OSError("simulated publication failure")
+
+    with monkeypatch.context() as patch:
+        if stage == "publish-error":
+            patch.setattr(Path, "hardlink_to", fail_publish)
+        else:
+            patch.setattr(Path, "write_bytes", fail_write)
+        with pytest.raises(SystemExit) as exc:
+            main()
+    assert exc.value.code == 2
+    assert list(tmp_path.iterdir()) == [source]
+    assert source.read_bytes() == malformed
+    # The same operation can be retried after the failure without cleanup.
+    main()
+    assert target.read_bytes() == _lyria_wav()
+    assert set(tmp_path.iterdir()) == {source, target}
+
+
+def test_offline_lyria_repair_does_not_replace_concurrently_created_target(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    from md_to_audiobook.lyria_repair import main
+
+    source = tmp_path / "source.wav"
+    target = tmp_path / "target.wav"
+    malformed = _doubled_wav()
+    source.write_bytes(malformed)
+    monkeypatch.setattr(
+        sys, "argv", ["lyria_repair", str(source), str(target), "--confirm-complete"]
+    )
+    original_link = Path.hardlink_to
+
+    def competing_writer(path, temporary):
+        assert path == target and not path.exists()
+        assert temporary.read_bytes() == _lyria_wav()
+        path.write_bytes(b"concurrent output")
+        original_link(path, temporary)
+
+    monkeypatch.setattr(Path, "hardlink_to", competing_writer)
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert target.read_bytes() == b"concurrent output"
+    assert source.read_bytes() == malformed
+    assert set(tmp_path.iterdir()) == {source, target}
+
+
 @pytest.mark.parametrize(
     "kind",
     [
@@ -361,6 +447,17 @@ def test_offline_lyria_repair_cli_never_overwrites(tmp_path, monkeypatch):
         "outer",
         "missing-prediction",
         "unidentified",
+        "typed-unidentified",
+        "typed-malformed-audio",
+        "raw-prediction-list",
+        "typed-asset-list",
+        "plural-asset-list",
+        "empty-asset-list",
+        "conflicting-fields",
+        "metadata-wav",
+        "nested-wrong-mime",
+        "scalar-predictions",
+        "nested-untyped-wrapper",
     ],
 )
 def test_google_rejects_ambiguous_audio_before_cache(cloud, tmp_path, kind):
@@ -383,13 +480,141 @@ def test_google_rejects_ambiguous_audio_before_cache(cloud, tmp_path, kind):
         "outer": {"predictions": [{"audioContent": valid}], "result": {"asset": valid}},
         "missing-prediction": {"predictions": [{}], "result": {"asset": valid}},
         "unidentified": {"debug": {"reference": valid}},
+        "typed-unidentified": {"result": {"mimeType": "audio/wav", "debug": valid}},
+        "typed-malformed-audio": {
+            "predictions": [
+                {"mimeType": "audio/wav", "audio": "!!!secret!!!", "debug": valid}
+            ]
+        },
+        "raw-prediction-list": {"predictions": [["!!!secret!!!", valid]]},
+        "typed-asset-list": {
+            "result": {"mimeType": "audio/wav", "asset": ["!!!secret!!!", valid]}
+        },
+        "plural-asset-list": {"result": {"assets": [valid, None]}},
+        "empty-asset-list": {"result": {"assets": []}},
+        "conflicting-fields": {"result": {"asset": valid, "audioContent": None}},
+        "metadata-wav": {
+            "predictions": [{"audioContent": valid, "metadata": {"reference": valid}}]
+        },
+        "nested-wrong-mime": {
+            "result": {"mimeType": "audio/mp3", "asset": {"audioContent": valid}}
+        },
+        "scalar-predictions": {"predictions": valid},
+        "nested-untyped-wrapper": {"result": {"unknown": {"audioContent": valid}}},
     }
-    response.payload = cases[kind]
+    response.raw_json = json.dumps(cases[kind])
     req = _request(backend="google", google_project="my-project")
     cache = MusicCache(tmp_path, [])
     with pytest.raises(RuntimeError, match="Audiofehler") as exc:
         cache.generate(req, LyriaBackend())
     assert "secret" not in str(exc.value)
+    assert len(calls) == 1 and cache.read(req) is None
+    assert not list(cache.directory.glob("*.wav"))
+    assert not list(cache.directory.glob("*.sha256"))
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "metadata-reference",
+        "audio-field",
+        "bytes-field",
+        "raw-single-prediction",
+        "singleton-asset-list",
+        "nested-asset-envelope",
+        "nested-json-envelope",
+        "root-audio",
+    ],
+)
+def test_google_supported_response_paths_are_verified_and_cached(
+    cloud, tmp_path, shape
+):
+    response, calls = cloud
+    data = _wav()
+    valid = _encoded(data)
+    shapes = {
+        "metadata-reference": {
+            "predictions": [
+                {
+                    "mimeType": "audio/wav",
+                    "audioContent": valid,
+                    "metadata": {"asset": "projects/my-project/assets/123"},
+                }
+            ]
+        },
+        "audio-field": {"predictions": [{"mimeType": "audio/wav", "audio": valid}]},
+        "bytes-field": {"predictions": [{"bytesBase64Encoded": valid}]},
+        "raw-single-prediction": {"predictions": [valid]},
+        "singleton-asset-list": {"result": {"asset": [valid]}},
+        "nested-asset-envelope": {"result": {"asset": {"audioContent": valid}}},
+        "nested-json-envelope": {
+            "result": {
+                "mimeType": "application/json",
+                "assets": [{"mimeType": "audio/wav", "bytesBase64Encoded": valid}],
+            }
+        },
+        "root-audio": {"audioContent": valid},
+    }
+    response.raw_json = json.dumps(shapes[shape])
+    req = _request(backend="google", google_project="my-project")
+    cache = MusicCache(tmp_path, [])
+    first = cache.generate(req, LyriaBackend())
+    wav, checksum = cache._paths(req)
+    digest = hashlib.sha256(data).hexdigest()
+    assert wav.read_bytes() == data and checksum.read_text().strip() == digest
+    assert cache.generate(req, LyriaBackend()).digest == first.digest == digest
+    assert len(calls) == 1
+
+
+def _duplicate_audio_response():
+    first = json.dumps(_encoded(_wav()))
+    second = json.dumps(_encoded(_wav(frequency=440)))
+    return (
+        '{"predictions":[{"mimeType":"audio/wav","audioContent":'
+        + first
+        + ',"audioContent":'
+        + second
+        + '}]}'
+    )
+
+
+@pytest.mark.parametrize(
+    "kind", ["audioContent", "predictions", "mimeType", "escaped-key", "metadata"]
+)
+def test_google_rejects_duplicate_raw_json_keys_before_cache(cloud, tmp_path, kind):
+    response, calls = cloud
+    first = json.dumps(_encoded(_wav()))
+    second = json.dumps(_encoded(_wav(frequency=440)))
+    if kind == "audioContent":
+        response.raw_json = _duplicate_audio_response()
+    elif kind == "predictions":
+        response.raw_json = (
+            '{"predictions":[{"audioContent":'
+            + first
+            + '}],"predictions":[{"audioContent":'
+            + second
+            + '}]}'
+        )
+    elif kind == "mimeType":
+        response.raw_json = (
+            '{"mimeType":"audio/mp3","mimeType":"audio/wav","audioContent":'
+            + first
+            + "}"
+        )
+    elif kind == "escaped-key":
+        # JSON spelling differences still name the same decoded key.
+        response.raw_json = (
+            '{"audioContent":' + first + r',"\u0061udioContent":' + second + "}"
+        )
+    else:
+        response.raw_json = (
+            '{"audioContent":' + first + ',"metadata":{"secret":1,"secret":1}}'
+        )
+    req = _request(backend="google", google_project="my-project")
+    cache = MusicCache(tmp_path, [])
+    with pytest.raises(RuntimeError, match="Audiofehler") as exc:
+        cache.generate(req, LyriaBackend())
+    assert "secret" not in str(exc.value) and "Authentifizierungs" not in str(exc.value)
     assert len(calls) == 1 and cache.read(req) is None
     assert not list(cache.directory.glob("*.wav"))
     assert not list(cache.directory.glob("*.sha256"))
@@ -416,7 +641,7 @@ def test_google_nested_mime_describes_the_audio_object_not_its_envelope(cloud):
 def test_google_decode_errors_have_audio_classification(cloud, kind):
     response, calls = cloud
     if kind == "json":
-        response.payload = ValueError("secret")
+        response.raw_json = '{"secret":'
     elif kind == "recursion":
         response.payload = RecursionError("secret")
     elif kind == "deep":
@@ -618,29 +843,66 @@ def test_google_cache_version_invalidates_only_old_google_entries(tmp_path):
     google = _request(backend="google", google_project="my-project")
     local = _request()
 
-    def legacy_key(req):
+    def key_at_version(req, version):
         return fingerprint(
-            {"version": 2, "backend": req.backend, "request": asdict(req)}
+            {"version": version, "backend": req.backend, "request": asdict(req)}
         )
 
-    for req in (google, local):
+    for req, version in ((google, 2), (google, 3), (local, 2)):
         data = _wav()
-        path = cache.directory / f"{legacy_key(req)}.wav"
+        path = cache.directory / f"{key_at_version(req, version)}.wav"
         path.write_bytes(data)
         path.with_suffix(".sha256").write_text(
             hashlib.sha256(data).hexdigest(), encoding="ascii"
         )
-    assert google.key != legacy_key(google)
+    assert google.key == key_at_version(google, 4)
     assert cache.read(google) is None
-    assert local.key == legacy_key(local)
+    assert local.key == key_at_version(local, 2)
     assert cache.read(local) is not None
-    assert len(list(cache.directory.glob("*.wav"))) == 2
+    assert len(list(cache.directory.glob("*.wav"))) == 3
+
+
+def test_google_legacy_cache_miss_is_reported_without_calls(
+    tmp_path, cloud, monkeypatch, capsys
+):
+    response, calls = cloud
+    speech = MockSpeech()
+    monkeypatch.setattr(pipeline, "Synthesizer", lambda **kwargs: speech)
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    config = StudioMusic("auto", backend="google", google_project="my-project")
+    cache = MusicCache(out, [source])
+    seed = cache.ensure_seed_key()
+    book = parse_structured_markdown(source.read_text(encoding="utf-8"))
+    req = music_request(book, book.title, config, seed_key=seed)
+    old_key = fingerprint(
+        {"version": 3, "backend": req.backend, "request": asdict(req)}
+    )
+    old_wav = cache.directory / f"{old_key}.wav"
+    old_checksum = old_wav.with_suffix(".sha256")
+    old_data = _wav(frequency=440)
+    old_wav.write_bytes(old_data)
+    old_checksum.write_text(hashlib.sha256(old_data).hexdigest(), encoding="ascii")
+    before = _snapshot(out)
+    args = {"mode": "studio", "resume": True, "studio_music": config}
+    pipeline.generate_audiobook(source, out, **args, dry_run=True)
+    log = capsys.readouterr().out
+    assert "Musikcache: Miss" in log and "0.06 USD" in log
+    assert not calls and not speech.calls and _snapshot(out) == before
+    response.raw_json = json.dumps({"result": {"asset": _encoded(_wav())}})
+    paths = pipeline.generate_audiobook(source, out, **args)
+    assert len(calls) == 1 and len(paths) == 3 and speech.calls
+    assert cache.read(req).digest == hashlib.sha256(_wav()).hexdigest()
+    assert old_wav.read_bytes() == old_data
+    assert old_checksum.read_bytes() == before[old_checksum.relative_to(out)]
 
 
 def test_google_real_adapter_cache_render_and_resume(tmp_path, cloud, monkeypatch):
     response, calls = cloud
     data = _lyria_wav()
-    response.payload = {"result": {"asset": _encoded(data)}}
+    response.raw_json = json.dumps(
+        {"result": {"asset": _encoded(data), "metadata": {"asset": "resource-id"}}}
+    )
     speech = MockSpeech()
     monkeypatch.setattr(pipeline, "Synthesizer", lambda **kwargs: speech)
     source = _book(tmp_path)
@@ -707,7 +969,10 @@ def test_google_confirmed_offline_repair_renders_as_file_without_music_calls(
     assert not calls and not speech.calls and _snapshot(out) == before
 
 
-@pytest.mark.parametrize("kind", ["doubled", "ambiguous", "truncated"])
+@pytest.mark.parametrize(
+    "kind",
+    ["doubled", "ambiguous", "truncated", "typed-audio", "list", "duplicate-json"],
+)
 def test_google_real_adapter_failure_preserves_existing_outputs(
     tmp_path, cloud, monkeypatch, kind
 ):
@@ -726,6 +991,22 @@ def test_google_real_adapter_failure_preserves_existing_outputs(
         response.payload = {
             "predictions": [{"audioContent": _encoded(_wav()), "other": "UklGR!"}]
         }
+    elif kind == "typed-audio":
+        response.raw_json = json.dumps(
+            {
+                "predictions": [
+                    {
+                        "mimeType": "audio/wav",
+                        "audio": "invalid",
+                        "debug": _encoded(_wav()),
+                    }
+                ]
+            }
+        )
+    elif kind == "list":
+        response.raw_json = json.dumps({"predictions": [["invalid", _encoded(_wav())]]})
+    elif kind == "duplicate-json":
+        response.raw_json = _duplicate_audio_response()
     else:
         response.payload = {"result": {"asset": _encoded(_lyria_wav()[:-4])}}
     config = StudioMusic("auto", backend="google", google_project="my-project")

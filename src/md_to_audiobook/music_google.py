@@ -1,7 +1,6 @@
 """Google Lyria 2 via Vertex AI REST and the existing Google ADC credentials."""
 
 import base64
-from collections.abc import Iterator
 
 from md_to_audiobook.audio_io import normalize_generated_wav
 from md_to_audiobook.lyria_repair import has_doubled_pcm_lengths
@@ -19,56 +18,72 @@ class _GoogleMusicError(RuntimeError):
     """A safe, user-facing status message."""
 
 
-# Known audio fields are candidates even if their values are malformed. Other
-# RIFF-looking strings are also potential candidates, not silently discarded.
-_AUDIO_FIELDS = {"audioContent", "bytesBase64Encoded"}
+# Only these fields declare audio positions. Metadata is never a fallback
+# source of audio, even when an enclosing object has MIME type audio/wav.
+_ENCODED_FIELDS = {"audioContent", "bytesBase64Encoded"}
+_ENVELOPE_FIELDS = {"result", "audio", "asset"}
+_LIST_FIELDS = {"predictions", "assets"}
+_AUDIO_FIELDS = _ENCODED_FIELDS | _ENVELOPE_FIELDS | _LIST_FIELDS
 
 
-def _wav_candidates(
-    value: object, *, raw_prediction: bool = False
-) -> Iterator[tuple[object, object, bool]]:
-    # Iterative traversal avoids stack exhaustion on deeply nested JSON.
-    # A WAV-looking value in an unspecified field is a competing candidate,
-    # but not sufficient on its own to identify the generated asset.
-    stack: list[tuple[object, object, bool]] = [(value, "audio/wav", raw_prediction)]
-    while stack:
-        item, mime, identified = stack.pop()
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate keys before a JSON decoder can discard their values."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _contains_riff_like(value: object) -> bool:
+    """Detect competing audio in metadata without using it as a candidate."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
         if isinstance(item, dict):
-            mime = item.get("mimeType", "audio/wav")
-            for key, child in item.items():
-                if key == "mimeType":
-                    continue
-                if key in _AUDIO_FIELDS or (
-                    key == "asset" and not isinstance(child, (dict, list))
-                ):
-                    yield child, mime, True
-                else:
-                    stack.append((child, mime, item.get("mimeType") == "audio/wav"))
+            pending.extend(item.values())
         elif isinstance(item, list):
-            # Nested objects establish their own MIME; bare list values don't.
-            stack.extend((child, mime, identified) for child in item)
+            pending.extend(item)
         elif isinstance(item, str) and item.startswith("UklGR"):
-            yield item, mime, identified
+            return True
+    return False
+
+
+def _encoded_audio(payload: object) -> str:
+    # Walk only supported audio positions. Every object must select one field
+    # and every supported array must contain exactly one element, even if an
+    # element is malformed. Never search for one successfully decodable WAV.
+    if not isinstance(payload, dict):
+        raise TypeError("expected a JSON object")
+    item = payload
+    while True:
+        (field,) = item.keys() & _AUDIO_FIELDS
+        for key, value in item.items():
+            if key != field and _contains_riff_like(value):
+                raise ValueError("competing audio in response metadata")
+        mime = item.get("mimeType", "audio/wav")
+        if mime not in ("audio/wav", "application/json"):
+            raise ValueError("unsupported audio or envelope MIME type")
+        candidate = item[field]
+        if field in _LIST_FIELDS or (
+            field in _ENVELOPE_FIELDS and isinstance(candidate, list)
+        ):
+            if not isinstance(candidate, list) or len(candidate) != 1:
+                raise ValueError("expected exactly one audio list element")
+            candidate = candidate[0]
+        if field not in _ENCODED_FIELDS and isinstance(candidate, dict):
+            # Nested objects establish their own MIME. JSON envelopes may
+            # contain audio objects, but a bare audio string must be WAV.
+            item = candidate
+            continue
+        if mime != "audio/wav" or not isinstance(candidate, str):
+            raise ValueError("expected WAV audio")
+        return candidate
 
 
 def _decode_clip(payload: object) -> bytes:
-    if not isinstance(payload, dict):
-        raise TypeError("expected a JSON object")
-    if "predictions" in payload:
-        predictions = payload["predictions"]
-        if not isinstance(predictions, list) or len(predictions) != 1:
-            raise ValueError("expected one prediction")
-        # A prediction is authoritative; never substitute an unrelated root
-        # value for it or accept competing WAV candidates outside it.
-        (candidate,) = _wav_candidates(predictions[0], raw_prediction=True)
-        other = {key: value for key, value in payload.items() if key != "predictions"}
-        if next(_wav_candidates(other), None) is not None:
-            raise ValueError("ambiguous audio response")
-    else:
-        (candidate,) = _wav_candidates(payload)
-    encoded, mime, identified = candidate
-    if not identified or mime != "audio/wav" or not isinstance(encoded, str):
-        raise ValueError("expected WAV audio")
+    encoded = _encoded_audio(payload)
     clip = base64.b64decode(encoded, validate=True)
     if has_doubled_pcm_lengths(clip):
         raise _GoogleMusicError(
@@ -134,7 +149,8 @@ class LyriaBackend:
                         + MUSIC_HELP
                     )
                 try:
-                    return _decode_clip(response.json())
+                    payload = response.json(object_pairs_hook=_unique_json_object)
+                    return _decode_clip(payload)
                 except (TypeError, ValueError, RecursionError):
                     raise _GoogleMusicError(
                         "Google-Musik: Audiofehler in der Lyria-Antwort. " + MUSIC_HELP

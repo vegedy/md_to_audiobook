@@ -2,6 +2,7 @@
 
 import argparse
 import struct
+import tempfile
 from pathlib import Path
 
 from md_to_audiobook.audio_io import normalize_generated_wav
@@ -67,9 +68,16 @@ def main() -> None:
         repaired = repair_confirmed_lyria_wav(
             args.source.read_bytes(), confirm_complete=args.confirm_complete
         )
-        # Never overwrite the source or any other existing file.
-        with args.destination.open("xb") as output:
-            output.write(repaired)
+        # Publish only a fully written file, and never replace an existing
+        # destination (including one created concurrently). The temporary
+        # file is on the destination filesystem, so the hard link is atomic.
+        with tempfile.TemporaryDirectory(
+            prefix=".lyria-repair-", dir=args.destination.parent
+        ) as directory:
+            temporary = Path(directory) / "repaired.wav"
+            if temporary.write_bytes(repaired) != len(repaired):
+                raise OSError("Unvollständige WAV-Ausgabe.")
+            args.destination.hardlink_to(temporary)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 

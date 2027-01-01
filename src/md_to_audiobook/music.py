@@ -24,7 +24,7 @@ MusicDevice = Literal["auto", "cpu", "cuda"]
 MUSIC_RENDER_VERSION = 3
 MUSIC_GENERATION_VERSION = 2
 # Old Google entries may contain silently repaired fragments or wrong candidates.
-GOOGLE_MUSIC_GENERATION_VERSION = 3
+GOOGLE_MUSIC_GENERATION_VERSION = 4
 MUSIC_DURATION_SECONDS = 30
 SEED_KEY_BYTES = 32
 GOOGLE_MUSIC_PRICE_USD = 0.06
