@@ -23,6 +23,8 @@ MusicBackendName = Literal["local", "google"]
 MusicDevice = Literal["auto", "cpu", "cuda"]
 MUSIC_RENDER_VERSION = 3
 MUSIC_GENERATION_VERSION = 2
+# Old Google entries may contain silently repaired fragments or wrong candidates.
+GOOGLE_MUSIC_GENERATION_VERSION = 3
 MUSIC_DURATION_SECONDS = 30
 SEED_KEY_BYTES = 32
 GOOGLE_MUSIC_PRICE_USD = 0.06
@@ -139,7 +141,11 @@ class MusicRequest:
         # Serialize the same parameters that the adapters actually use.
         return fingerprint(
             {
-                "version": MUSIC_GENERATION_VERSION,
+                "version": (
+                    GOOGLE_MUSIC_GENERATION_VERSION
+                    if self.backend == "google"
+                    else MUSIC_GENERATION_VERSION
+                ),
                 "backend": self.backend,
                 "request": asdict(self),
             }

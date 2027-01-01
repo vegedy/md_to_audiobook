@@ -6,7 +6,8 @@ import multiprocessing
 import struct
 import subprocess
 import time
-from dataclasses import replace
+import wave
+from dataclasses import asdict, replace
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -16,6 +17,8 @@ from pydub import AudioSegment
 from pydub.generators import Sine
 
 from md_to_audiobook import music_local, music_preparation, pipeline
+from md_to_audiobook.lyria_repair import repair_confirmed_lyria_wav
+from md_to_audiobook.manifest import MANIFEST_NAME, fingerprint
 from md_to_audiobook.markdown import parse_structured_markdown
 from md_to_audiobook.music import StudioMusic, music_request, music_style
 from md_to_audiobook.music_cache import (
@@ -184,6 +187,8 @@ def cloud(monkeypatch):
             }
 
         def json(self):
+            if isinstance(self.payload, Exception):
+                raise self.payload
             return self.payload
 
     response = Response()
@@ -243,30 +248,215 @@ def test_google_reads_a_single_wav_in_an_alternate_response_shape(cloud):
     assert len(calls) == 1
 
 
-def test_google_repairs_the_observed_doubled_wav_header(cloud):
-    response, calls = cloud
-    data_size = 32 * 192000
+@lru_cache(maxsize=8)
+def _lyria_wav(duration_ms=32800):
     with BytesIO() as file:
-        Sine(260, sample_rate=48000).to_audio_segment(duration=32000).set_channels(
-            2
-        ).export(file, format="wav")
-        original = file.getvalue()
+        with wave.open(file, "wb") as writer:
+            writer.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+            writer.writeframes(b"\x00\x02\x00\xfe" * (48 * duration_ms))
+        return file.getvalue()
+
+
+def _doubled_wav(duration_ms=32800):
+    original = _lyria_wav(duration_ms)
     malformed = bytearray(original)
-    struct.pack_into("<I", malformed, 4, 2 * data_size + 36)
-    struct.pack_into("<I", malformed, 40, 2 * data_size)
-    response.payload["predictions"][0]["audioContent"] = base64.b64encode(
-        malformed
-    ).decode()
+    size = len(original) - 44
+    struct.pack_into("<I", malformed, 4, 2 * size + 36)
+    struct.pack_into("<I", malformed, 40, 2 * size)
+    return bytes(malformed)
+
+
+def _encoded(data):
+    return base64.b64encode(data).decode()
+
+
+@pytest.mark.parametrize("shape", ["prediction", "alternate"])
+def test_google_rejects_indistinguishable_header_and_truncation(cloud, shape):
+    response, calls = cloud
+    original = _lyria_wav()
+    genuinely_truncated = _lyria_wav(65600)[: len(original)]
+    # No algorithm looking only at these bytes can tell which happened.
+    assert genuinely_truncated == _doubled_wav()
+    encoded = _encoded(genuinely_truncated)
+    response.payload = (
+        {"predictions": [{"mimeType": "audio/wav", "audioContent": encoded}]}
+        if shape == "prediction"
+        else {"result": {"asset": encoded}}
+    )
     req = _request(backend="google", google_project="my-project")
-    assert LyriaBackend().generate(req) == original
+    with pytest.raises(RuntimeError, match="Audiofehler.*automatische Reparatur"):
+        LyriaBackend().generate(req)
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("status", [301, 400, 401, 403, 429, 500, 503])
-def test_google_never_retries_status_errors(cloud, status):
+@pytest.mark.parametrize("duration", [32000, 32800, 33000])
+def test_offline_lyria_repair_requires_confirmation_and_preserves_samples(duration):
+    malformed = _doubled_wav(duration)
+    with pytest.raises(ValueError, match="bestätigt"):
+        repair_confirmed_lyria_wav(malformed)
+    repaired = repair_confirmed_lyria_wav(malformed, confirm_complete=True)
+    assert repaired == _lyria_wav(duration)
+    assert repaired[44:] == malformed[44:]
+
+
+@pytest.mark.parametrize(
+    "kind", ["outside-low", "outside-high", "riff", "data", "frame", "format"]
+)
+def test_offline_lyria_repair_rejects_other_patterns(kind):
+    if kind == "outside-low":
+        data = _doubled_wav(31999)
+    elif kind == "outside-high":
+        data = _doubled_wav(33001)
+    else:
+        data = bytearray(_doubled_wav())
+        if kind == "riff":
+            struct.pack_into("<I", data, 4, len(data) - 8)
+        elif kind == "data":
+            struct.pack_into("<I", data, 40, len(data) - 44)
+        elif kind == "frame":
+            del data[-1:]
+        else:
+            struct.pack_into("<H", data, 22, 1)
+    with pytest.raises(ValueError, match="Längenmuster"):
+        repair_confirmed_lyria_wav(bytes(data), confirm_complete=True)
+
+
+def test_offline_lyria_repair_cli_never_overwrites(tmp_path, monkeypatch):
+    import sys
+
+    from md_to_audiobook.lyria_repair import main
+
+    source = tmp_path / "source.wav"
+    target = tmp_path / "target.wav"
+    malformed = _doubled_wav()
+    source.write_bytes(malformed)
+    argv = ["lyria_repair", str(source), str(target)]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2 and not target.exists()
+    monkeypatch.setattr(sys, "argv", [*argv, "--confirm-complete"])
+    main()
+    assert target.read_bytes() == _lyria_wav()
+    assert source.read_bytes() == malformed
+    with pytest.raises(SystemExit):
+        main()
+    assert target.read_bytes() == _lyria_wav()
+    monkeypatch.setattr(
+        sys, "argv", ["lyria_repair", str(source), str(source), "--confirm-complete"]
+    )
+    with pytest.raises(SystemExit):
+        main()
+    assert source.read_bytes() == malformed
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "two",
+        "valid-plus-malformed",
+        "canonical-malformed",
+        "canonical-type",
+        "conflicting-mime",
+        "outer",
+        "missing-prediction",
+        "unidentified",
+    ],
+)
+def test_google_rejects_ambiguous_audio_before_cache(cloud, tmp_path, kind):
+    response, calls = cloud
+    valid = _encoded(_wav())
+    malformed = valid[:100] + "!secret"
+    cases = {
+        "two": {"predictions": [{"audioContent": valid, "other": valid}]},
+        "valid-plus-malformed": {"result": {"asset": valid, "other": malformed}},
+        "canonical-malformed": {
+            "predictions": [{"audioContent": "secret", "debug": valid}]
+        },
+        "canonical-type": {"predictions": [{"audioContent": None, "debug": valid}]},
+        "conflicting-mime": {
+            "result": [
+                {"mimeType": "audio/wav", "asset": valid},
+                {"mimeType": "audio/mp3", "asset": malformed},
+            ]
+        },
+        "outer": {"predictions": [{"audioContent": valid}], "result": {"asset": valid}},
+        "missing-prediction": {"predictions": [{}], "result": {"asset": valid}},
+        "unidentified": {"debug": {"reference": valid}},
+    }
+    response.payload = cases[kind]
+    req = _request(backend="google", google_project="my-project")
+    cache = MusicCache(tmp_path, [])
+    with pytest.raises(RuntimeError, match="Audiofehler") as exc:
+        cache.generate(req, LyriaBackend())
+    assert "secret" not in str(exc.value)
+    assert len(calls) == 1 and cache.read(req) is None
+    assert not list(cache.directory.glob("*.wav"))
+    assert not list(cache.directory.glob("*.sha256"))
+
+
+def test_google_nested_mime_describes_the_audio_object_not_its_envelope(cloud):
+    response, calls = cloud
+    response.payload = {
+        "result": {
+            "mimeType": "application/json",
+            "assets": [
+                {"mimeType": "audio/wav", "bytesBase64Encoded": _encoded(_wav())}
+            ],
+        }
+    }
+    req = _request(backend="google", google_project="my-project")
+    assert LyriaBackend().generate(req) == _wav()
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "kind", ["json", "recursion", "deep", "base64", "truncated", "riff-length"]
+)
+def test_google_decode_errors_have_audio_classification(cloud, kind):
+    response, calls = cloud
+    if kind == "json":
+        response.payload = ValueError("secret")
+    elif kind == "recursion":
+        response.payload = RecursionError("secret")
+    elif kind == "deep":
+        nested = "secret"
+        for _ in range(1500):
+            nested = [nested]
+        response.payload = {"result": nested}
+    elif kind == "base64":
+        response.payload = {"result": {"asset": "UklGRsecretä"}}
+    elif kind == "truncated":
+        response.payload = {"result": {"asset": _encoded(_wav()[:-2])}}
+    else:
+        data = bytearray(_wav())
+        struct.pack_into("<I", data, 4, len(data) + 99)
+        response.payload = {"result": {"asset": _encoded(data)}}
+    req = _request(backend="google", google_project="my-project")
+    with pytest.raises(RuntimeError, match="Audiofehler") as exc:
+        LyriaBackend().generate(req)
+    assert "secret" not in str(exc.value)
+    assert "Authentifizierungs" not in str(exc.value)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (301, "HTTP 301"),
+        (400, "HTTP 400"),
+        (401, "Authentifizierung oder Zugriff verweigert"),
+        (403, "Authentifizierung oder Zugriff verweigert"),
+        (429, "Kontingent oder Rate-Limit"),
+        (500, "HTTP 500"),
+        (503, "HTTP 503"),
+    ],
+)
+def test_google_never_retries_status_errors(cloud, status, message):
     response, calls = cloud
     response.status_code = status
-    with pytest.raises(RuntimeError, match="Google-Musik.*--music off"):
+    response.payload = AssertionError("must not decode a non-200 response")
+    with pytest.raises(RuntimeError, match=f"Google-Musik.*{message}.*--music off"):
         LyriaBackend().generate(_request(backend="google", google_project="my-project"))
     assert len(calls) == 1
 
@@ -312,6 +502,27 @@ class MockMusic:
         if self.failure:
             raise self.failure
         return _wav(260 + 20 * len(self.calls))
+
+
+def test_cache_rejects_bad_riff_with_valid_checksum(tmp_path, monkeypatch):
+    cache = MusicCache(tmp_path, [])
+    req = _request(backend="google", google_project="my-project")
+    backend = MockMusic()
+    cache.generate(req, backend)
+    wav = cache.directory / f"{req.key}.wav"
+    checksum = wav.with_suffix(".sha256")
+    damaged = bytearray(wav.read_bytes())
+    struct.pack_into("<I", damaged, 4, len(damaged) - 7)
+    wav.write_bytes(damaged)
+    checksum.write_text(hashlib.sha256(damaged).hexdigest(), encoding="ascii")
+    assert cache.read(req) is None
+    before = wav.read_bytes(), checksum.read_bytes()
+    monkeypatch.setattr(backend, "generate", lambda _: bytes(damaged))
+    with pytest.raises(RuntimeError, match="PCM-WAV"):
+        cache.generate(req, backend)
+    assert cache.read(req) is None
+    assert (wav.read_bytes(), checksum.read_bytes()) == before
+    assert not list(cache.directory.glob(".md-to-audiobook-*"))
 
 
 def test_cache_verified_and_atomic(tmp_path):
@@ -399,6 +610,133 @@ def _snapshot(directory):
         for p in directory.rglob("*")
         if p.is_file()
     }
+
+
+def test_google_cache_version_invalidates_only_old_google_entries(tmp_path):
+    cache = MusicCache(tmp_path, [])
+    cache.directory.mkdir()
+    google = _request(backend="google", google_project="my-project")
+    local = _request()
+
+    def legacy_key(req):
+        return fingerprint(
+            {"version": 2, "backend": req.backend, "request": asdict(req)}
+        )
+
+    for req in (google, local):
+        data = _wav()
+        path = cache.directory / f"{legacy_key(req)}.wav"
+        path.write_bytes(data)
+        path.with_suffix(".sha256").write_text(
+            hashlib.sha256(data).hexdigest(), encoding="ascii"
+        )
+    assert google.key != legacy_key(google)
+    assert cache.read(google) is None
+    assert local.key == legacy_key(local)
+    assert cache.read(local) is not None
+    assert len(list(cache.directory.glob("*.wav"))) == 2
+
+
+def test_google_real_adapter_cache_render_and_resume(tmp_path, cloud, monkeypatch):
+    response, calls = cloud
+    data = _lyria_wav()
+    response.payload = {"result": {"asset": _encoded(data)}}
+    speech = MockSpeech()
+    monkeypatch.setattr(pipeline, "Synthesizer", lambda **kwargs: speech)
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    args = {
+        "mode": "studio",
+        "language": "en",
+        "resume": True,
+        "studio_music": StudioMusic(
+            "auto", backend="google", google_project="my-project", fade_out_ms=500
+        ),
+    }
+    paths = pipeline.generate_audiobook(source, out, **args)
+    assert len(paths) == 3 and len(calls) == 1 and speech.calls
+    music_dir = out / MUSIC_CACHE_NAME
+    (cached,) = music_dir.glob("*.wav")
+    assert cached.read_bytes() == data
+    expected_digest = hashlib.sha256(data).hexdigest()
+    assert cached.with_suffix(".sha256").read_text().strip() == expected_digest
+    assert (out / MANIFEST_NAME).is_file()
+    assert AudioSegment.from_wav(paths[0])[1000:1100].rms > 0
+    assert AudioSegment.from_wav(paths[-1])[-100:-50].rms > 0
+    previous = _snapshot(out)
+    speech.calls.clear()
+    exports = []
+    original_export = pipeline._export_chapter
+
+    def export(audio, path, **kwargs):
+        exports.append(path)
+        original_export(audio, path, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_export_chapter", export)
+    assert pipeline.generate_audiobook(source, out, **args, dry_run=True) == paths
+    assert _snapshot(out) == previous
+    assert pipeline.generate_audiobook(source, out, **args) == paths
+    assert not exports and not speech.calls and len(calls) == 1
+    paths[-1].unlink()
+    assert pipeline.generate_audiobook(source, out, **args) == paths
+    assert exports == [paths[-1]] and not speech.calls and len(calls) == 1
+    assert paths[-1].read_bytes() == previous[paths[-1].relative_to(out)]
+
+
+def test_google_confirmed_offline_repair_renders_as_file_without_music_calls(
+    tmp_path, cloud, monkeypatch
+):
+    _, calls = cloud
+    speech = MockSpeech()
+    monkeypatch.setattr(pipeline, "Synthesizer", lambda **kwargs: speech)
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    motif = tmp_path / "motif.wav"
+    motif.write_bytes(repair_confirmed_lyria_wav(_doubled_wav(), confirm_complete=True))
+    args = {
+        "mode": "studio",
+        "resume": True,
+        "studio_music": StudioMusic("file", file=motif, fade_out_ms=500),
+    }
+    paths = pipeline.generate_audiobook(source, out, **args)
+    assert len(paths) == 3 and not calls
+    assert not (out / MUSIC_CACHE_NAME).exists()
+    before = _snapshot(out)
+    speech.calls.clear()
+    assert pipeline.generate_audiobook(source, out, **args) == paths
+    assert not calls and not speech.calls and _snapshot(out) == before
+
+
+@pytest.mark.parametrize("kind", ["doubled", "ambiguous", "truncated"])
+def test_google_real_adapter_failure_preserves_existing_outputs(
+    tmp_path, cloud, monkeypatch, kind
+):
+    response, calls = cloud
+    speech = MockSpeech()
+    monkeypatch.setattr(pipeline, "Synthesizer", lambda **kwargs: speech)
+    source = _book(tmp_path)
+    out = tmp_path / "out"
+    args = {"mode": "studio", "language": "en", "resume": True}
+    paths = pipeline.generate_audiobook(source, out, **args)
+    before = _snapshot(out)
+    speech.calls.clear()
+    if kind == "doubled":
+        response.payload = {"result": {"asset": _encoded(_doubled_wav())}}
+    elif kind == "ambiguous":
+        response.payload = {
+            "predictions": [{"audioContent": _encoded(_wav()), "other": "UklGR!"}]
+        }
+    else:
+        response.payload = {"result": {"asset": _encoded(_lyria_wav()[:-4])}}
+    config = StudioMusic("auto", backend="google", google_project="my-project")
+    with pytest.raises(RuntimeError, match="Audiofehler"):
+        pipeline.generate_audiobook(source, out, **args, studio_music=config)
+    assert len(calls) == 1 and not speech.calls
+    assert all((out / path).read_bytes() == data for path, data in before.items())
+    assert list(out.glob("*.wav")) and all(path.is_file() for path in paths)
+    music_dir = out / MUSIC_CACHE_NAME
+    assert not list(music_dir.glob("*.wav")) and not list(music_dir.glob("*.sha256"))
+    assert not list(music_dir.glob(".md-to-audiobook-*"))
 
 
 def test_auto_dry_run_resume_and_boundary_invalidation(
