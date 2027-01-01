@@ -574,7 +574,7 @@ def _duplicate_audio_response():
         + first
         + ',"audioContent":'
         + second
-        + '}]}'
+        + "}]}"
     )
 
 
@@ -593,7 +593,7 @@ def test_google_rejects_duplicate_raw_json_keys_before_cache(cloud, tmp_path, ki
             + first
             + '}],"predictions":[{"audioContent":'
             + second
-            + '}]}'
+            + "}]}"
         )
     elif kind == "mimeType":
         response.raw_json = (
