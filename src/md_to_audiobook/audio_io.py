@@ -10,66 +10,90 @@ from array import array
 from pydub import AudioSegment
 
 _PCM_GUID = bytes.fromhex("0100000000001000800000aa00389b71")
+_FLOAT_GUID = bytes.fromhex("0300000000001000800000aa00389b71")
 
 
-def _pcm_stream(data: bytes) -> io.BytesIO:
-    """Expose extensible integer PCM as classic PCM, also on Python 3.11."""
-    stream = io.BytesIO(data)
-    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
-        return stream  # Let wave report the invalid header.
-
-    # A fmt chunk may be preceded by metadata; RIFF chunks are word-aligned.
+def _wav_parts(data: bytes) -> tuple[bytes, bytes]:
+    """Validate the entire RIFF container, including chunks after the audio."""
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("Ungültiges WAV.")
+    end = 8 + struct.unpack_from("<I", data, 4)[0]
+    if end != len(data):
+        raise ValueError("Ungültige WAV-RIFF-Länge.")
+    fmt = frames = None
     offset = 12
-    while offset + 8 <= len(data):
+    while offset < end:
+        if offset + 8 > end:
+            raise ValueError("Unvollständiger WAV-Chunkheader.")
         kind, size = struct.unpack_from("<4sI", data, offset)
         start = offset + 8
+        stop = start + size
+        if stop > end:
+            raise ValueError("Unvollständiger WAV-Chunk.")
         if kind == b"fmt ":
-            if size < 2 or start + size > len(data):
-                raise ValueError("Unvollständiger WAV-Formatheader.")
-            tag = struct.unpack_from("<H", data, start)[0]
-            if tag == 0xFFFE:  # WAVE_FORMAT_EXTENSIBLE
-                if size < 40:
-                    raise ValueError("Unvollständiger extensibler WAV-Formatheader.")
-                extension_size, valid_bits = struct.unpack_from("<HH", data, start + 16)
-                bits = struct.unpack_from("<H", data, start + 14)[0]
-                if (
-                    extension_size < 22
-                    or 18 + extension_size > size
-                    or not 0 < valid_bits <= bits
-                    or data[start + 24 : start + 40] != _PCM_GUID
-                ):
-                    raise ValueError("Ungültiges extensibles PCM-WAV-Format.")
-                # The sample container, alignment and data are unchanged. Only
-                # the format tag needs translating for the older wave reader.
-                stream.seek(start)
-                stream.write(b"\x01\x00")
-                stream.seek(0)
-            break
-        offset = start + size + size % 2
-    return stream
+            if fmt is not None or size < 16:
+                raise ValueError("Ungültiger WAV-Formatheader.")
+            fmt = data[start:stop]
+        elif kind == b"data":
+            if fmt is None or frames is not None:
+                raise ValueError("Ungültiger WAV-Datenchunk.")
+            frames = data[start:stop]
+        # RIFF chunks are word-aligned. Accept an unpadded final odd-sized
+        # data chunk as written by Python's wave module (e.g. 8-bit mono),
+        # but never missing declared sample bytes or padding between chunks.
+        offset = stop if stop == end and kind == b"data" else stop + size % 2
+        if offset > end:
+            raise ValueError("Unvollständiges WAV-Padding.")
+    if fmt is None or frames is None:
+        raise ValueError("WAV-Format- oder Datenchunk fehlt.")
+    return fmt, frames
+
+
+def _wav_samples(data: bytes) -> tuple[int, int, int, int, bytes]:
+    fmt, frames = _wav_parts(data)
+    tag, channels, rate, byte_rate, alignment, bits = struct.unpack_from("<HHIIHH", fmt)
+    if tag == 0xFFFE:  # WAVE_FORMAT_EXTENSIBLE
+        if len(fmt) < 40:
+            raise ValueError("Unvollständiger extensibler WAV-Formatheader.")
+        extension_size, valid_bits = struct.unpack_from("<HH", fmt, 16)
+        if extension_size < 22 or 18 + extension_size > len(fmt):
+            raise ValueError("Ungültiger extensibler WAV-Formatheader.")
+        subtype = fmt[24:40]
+        if subtype == _PCM_GUID and 0 < valid_bits <= bits:
+            tag = 1
+        elif subtype == _FLOAT_GUID and valid_bits == bits == 32:
+            tag = 3
+        else:
+            raise ValueError("Ungültiges extensibles WAV-Format.")
+    if rate <= 0:
+        raise ValueError("Ungültige WAV-Samplerate.")
+    if channels not in (1, 2) or not (
+        (tag == 1 and bits in (8, 16, 24, 32)) or (tag == 3 and bits == 32)
+    ):
+        raise ValueError("Nur Mono-/Stereo-Integer-PCM oder IEEE-Float32-WAV erlaubt.")
+    width = bits // 8
+    if (
+        alignment != channels * width
+        or byte_rate != rate * alignment
+        or len(frames) % alignment
+    ):
+        raise ValueError("Ungültige WAV-Frameausrichtung oder Datenlänge.")
+    return tag, rate, width, channels, frames
 
 
 def read_pcm_wav(data: bytes) -> AudioSegment:
-    with wave.open(_pcm_stream(data), "rb") as wav:
-        rate = wav.getframerate()
-        if rate <= 0:
-            raise ValueError("Ungültige WAV-Samplerate.")
-        width = wav.getsampwidth()
-        channels = wav.getnchannels()
-        if width not in (1, 2, 3, 4) or channels not in (1, 2):
-            raise ValueError("Nur Mono-/Stereo-PCM (8, 16, 24 oder 32 Bit) erlaubt.")
-        frames = wav.readframes(wav.getnframes())
-        if len(frames) != wav.getnframes() * width * channels:
-            raise ValueError("Unvollständige WAV-Datei.")
-        if width == 1:
-            # PCM WAV stores 8-bit samples unsigned; AudioSegment uses signed PCM.
-            frames = frames.translate(bytes((i + 128) % 256 for i in range(256)))
-        return AudioSegment(
-            data=frames,
-            sample_width=width,
-            frame_rate=rate,
-            channels=channels,
-        )
+    tag, rate, width, channels, frames = _wav_samples(data)
+    if tag != 1:
+        raise ValueError("Nur Integer-PCM-WAV erlaubt.")
+    if width == 1:
+        # PCM WAV stores 8-bit samples unsigned; AudioSegment uses signed PCM.
+        frames = frames.translate(bytes((i + 128) % 256 for i in range(256)))
+    return AudioSegment(
+        data=frames,
+        sample_width=width,
+        frame_rate=rate,
+        channels=channels,
+    )
 
 
 def normalize_generated_wav(data: bytes) -> bytes:
@@ -79,53 +103,9 @@ def normalize_generated_wav(data: bytes) -> bytes:
     the installed audio backend, the WAV can use float rather than integer PCM.
     This adapter keeps the cache/renderer PCM-only without requiring FFmpeg.
     """
-    try:
-        read_pcm_wav(data)
+    tag, rate, _, channels, frames = _wav_samples(data)
+    if tag == 1:
         return data
-    except (ValueError, EOFError, wave.Error):
-        pass
-
-    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
-        raise ValueError("Ungültiges generiertes WAV.")
-    end = 8 + struct.unpack_from("<I", data, 4)[0]
-    if end > len(data):
-        raise ValueError("Unvollständiges generiertes WAV.")
-    fmt = frames = None
-    offset = 12
-    while offset + 8 <= end:
-        kind, size = struct.unpack_from("<4sI", data, offset)
-        start = offset + 8
-        if start + size > end:
-            raise ValueError("Unvollständiges generiertes WAV.")
-        if kind == b"fmt ":
-            fmt = data[start : start + size]
-        elif kind == b"data":
-            frames = data[start : start + size]
-        offset = start + size + size % 2
-
-    if fmt is None or len(fmt) < 16 or frames is None:
-        raise ValueError("Ungültiges generiertes WAV.")
-    tag, channels, rate, byte_rate, alignment, bits = struct.unpack_from("<HHIIHH", fmt)
-    # WAVE_FORMAT_EXTENSIBLE with KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.
-    if tag == 0xFFFE and len(fmt) >= 40:
-        extension_size, valid_bits = struct.unpack_from("<HH", fmt, 16)
-        if (
-            extension_size >= 22
-            and 18 + extension_size <= len(fmt)
-            and valid_bits == 32
-            and fmt[24:40] == b"\x03" + _PCM_GUID[1:]
-        ):
-            tag = 3
-    if (
-        tag != 3
-        or bits != 32
-        or channels not in (1, 2)
-        or rate <= 0
-        or alignment != channels * 4
-        or byte_rate != rate * alignment
-        or len(frames) % alignment
-    ):
-        raise ValueError("Nur Integer-PCM oder IEEE-Float32-WAV werden unterstützt.")
     samples = array("f")
     samples.frombytes(frames)
     if sys.byteorder != "little":

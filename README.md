@@ -423,6 +423,41 @@ uv run --locked --extra google md2audio examples/bericht.md --backend google --m
   vor Veröffentlichung; kein Backend garantiert, dass ein Motiv frei von
   Rechten Dritter ist.
 
+#### Lyria-Antworten und WAV-Reparatur
+
+Der Import folgt ausschließlich den definierten Audiopositionen:
+`audioContent`/`bytesBase64Encoded` enthalten Base64-Strings,
+`result`/`audio`/`asset` enthalten ein Audioobjekt, einen Base64-String oder
+eine einelementige Liste davon; `predictions`/`assets` sind Listen mit genau
+einem Audioobjekt oder Base64-String. Diese Positionen dürfen verschachtelt
+sein, pro Objekt ist jedoch nur eine Position zulässig. Explizite MIME-Typen
+sind `audio/wav` für Audiowerte und zusätzlich `application/json` für
+umschließende Objekte. Metadaten sind keine Quelle für Audiokandidaten;
+zusätzliche RIFF-ähnliche Werte dort gelten als Widerspruch. Doppelte
+JSON-Schlüssel, nicht unterstützte Strukturen, ungültiges Base64 und
+unvollständige WAV-Container werden abgelehnt; es gibt keinen automatischen
+zweiten API-Aufruf.
+
+Bei der Studio-Hörprobe wurden verdoppelte Längenfelder im einfachen
+Stereo-PCM-WAV (48 kHz, 16 Bit) beobachtet. Dieses Muster ist nicht von einer
+tatsächlich halb abgeschnittenen Datei unterscheidbar. Der automatische
+Import repariert es deshalb nicht. Nur wenn die Vollständigkeit einer
+bereits gesicherten Datei **unabhängig** vom fehlerhaften Header bestätigt
+wurde, können die Längenfelder lokal korrigiert werden:
+
+```bash
+uv run --offline --locked python -m md_to_audiobook.lyria_repair lyria.wav lyria-repariert.wav --confirm-complete
+```
+
+Die Quelle bleibt unverändert, die PCM-Daten bleiben bytegleich. Das Ziel
+wird erst nach vollständigem Schreiben einer temporären Datei atomar und
+ohne Überschreiben veröffentlicht (das Ziel-Dateisystem muss Hardlinks
+unterstützen). Bei einem Schreibfehler bleibt kein unvollständiges Ziel
+zurück. Die reparierte Datei kann anschließend mit
+`--music file --music-file lyria-repariert.wav` verwendet werden, ohne
+eine neue Musikgenerierung auszulösen. Die Bestätigung ist keine technische
+Vollständigkeitsprüfung und darf bei unbekannter Herkunft nicht gesetzt werden.
+
 #### Musikcache und Fehlerverhalten
 
 Automatisch erzeugte Motive (PCM-WAV und SHA-256-Prüfsumme) liegen in
@@ -437,6 +472,14 @@ oder während eines aktiven Laufs löschen. Wird der Schlüssel gelöscht oder
 beschädigt, wird er beim nächsten echten Lauf erneuert; alte Cache-Einträge
 werden dadurch nicht mehr verwendet. Frühere Cache-Einträge aus der
 Implementierung ohne privaten Schlüssel werden einmalig nicht wiederverwendet.
+Die Cache-Version für Google-Musik ist 4, da zuvor reparierte Fragmente
+oder falsch ausgewählte Audiokandidaten nicht zuverlässig von gültigen
+Einträgen unterscheidbar sind. Vorhandene Google-Cache-Dateien der
+Versionen 2 und 3 bleiben erhalten, werden aber nicht automatisch
+übernommen; der Dry-run zeigt die möglicherweise erneut anfallenden
+Generierungskosten.
+Bereits unabhängig geprüfte Motive können als eigene Musikdatei verwendet
+werden. Lokale Musikcache-Schlüssel bleiben unverändert.
 Der Musikcache wird auch bei `--no-resume` oder Python-Aufrufen mit
 `resume=None` gelesen und geschrieben. Änderungen an Fades, Pausen,
 TTS-Stimme oder Audioformat erfordern keine neue Musik. Eine Änderung am
